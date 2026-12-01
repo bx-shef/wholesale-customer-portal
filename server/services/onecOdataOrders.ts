@@ -343,15 +343,27 @@ export async function readOrderStatuses(client: ODataClient, now: Date): Promise
     // Без текста ошибки: в нём может быть адрес и фильтр запроса.
     console.error(`[orders:odata] trips of orders unavailable: ${(e as Error).name}`)
   }
+  // Состав заказов после правок менеджера (2797) — у неотменённых и ещё не закрытых давно; проводить
+  // заказ не обязательно: менеджер правит и непроведённый. Сбой — состав не трогаем, статусы идут.
+  let lines: Map<string, OrderLineRow[]> | null = null
+  try {
+    lines = await readOrderLines(client, docs.filter(d => !d.DeletionMark && !settled(d)).map(keyOf))
+  }
+  catch (e) {
+    console.warn(`[orders:odata] order lines unavailable, composition unchanged: ${(e as Error).name}`)
+  }
   return docs.flatMap((d) => {
     const k = keyOf(d)
     const row = orderStatusRow(d, `2000-01-01T00:00:00${ONEC_TZ}`, states?.get(k), { allLinesCancelled: cancelled.has(k), trip: shipping.trips.get(k) })
     if (!row) return []
     row.deliveryConfirmed = shipping.confirmed.has(row.orderGuid)
+    const own = lines?.get(k)
+    if (own?.length) row.lines = orderLinesOf(own)
+    const linesKey = row.lines ? createHash('sha1').update(row.lines.map(l => `${l.itemGuid}:${l.qty}:${l.price}:${l.cancelled ? 1 : 0}`).join('|')).digest('hex').slice(0, 12) : ''
     // Без DataVersion — пустая версия: такой заказ считается изменённым на каждом прогоне.
     // Подтверждение доставки и задание (статус, дата) — в версии через статус и дату отгрузки:
     // меняются по другим документам, а не по заказу.
-    return [{ row, version: d.DataVersion ? `${d.DataVersion}|${row.status}|${row.shipmentDate ?? ''}|${row.deliveryConfirmed ? 1 : 0}` : '' }]
+    return [{ row, version: d.DataVersion ? `${d.DataVersion}|${row.status}|${row.shipmentDate ?? ''}|${row.deliveryConfirmed ? 1 : 0}${linesKey ? `|${linesKey}` : ''}` : '' }]
   })
 }
 
@@ -372,6 +384,31 @@ export async function readAllLinesCancelled(client: ODataClient, orders: string[
     }
   }
   return new Set([...lines].filter(([, c]) => c.off === c.all).map(([k]) => k))
+}
+
+export interface OrderLineRow { Ref_Key: string, LineNumber?: string | number, Номенклатура_Key?: string, Количество?: number, Цена?: number, СуммаСНДС?: number, Отменено?: boolean }
+
+/** Строки «Товары» заказов (задача 2797): что сейчас в заказе после правок менеджера. */
+export async function readOrderLines(client: ODataClient, orders: string[]): Promise<Map<string, OrderLineRow[]>> {
+  const out = new Map<string, OrderLineRow[]>()
+  for (const $filter of orFilters(orders.map(g => `Ref_Key eq guid'${assertGuid(g)}'`))) {
+    const rows = await listAll<OrderLineRow>(client, 'Document_ЗаказКлиента_Товары', { $select: 'Ref_Key,LineNumber,Номенклатура_Key,Количество,Цена,СуммаСНДС,Отменено', $filter }, 'Ref_Key,LineNumber')
+    for (const r of rows) {
+      const k = r.Ref_Key.toLowerCase()
+      out.set(k, [...(out.get(k) ?? []), r])
+    }
+  }
+  return out
+}
+
+/** Строки 1С → строки контракта; без товара — пропуск. */
+export function orderLinesOf(rows: OrderLineRow[]): NonNullable<OrderStatusRowT['lines']> {
+  return rows.flatMap((r) => {
+    const g = ref(r.Номенклатура_Key)
+    if (!g) return []
+    const money = (v: number | undefined) => (typeof v === 'number' && Number.isFinite(v) ? Math.round(v * 100) / 100 : 0)
+    return [{ itemGuid: g, qty: Math.max(0, Number(r.Количество) || 0), price: money(r.Цена), total: money(r.СуммаСНДС), cancelled: r.Отменено === true }]
+  })
 }
 
 /** Закрытый документом заказ старше стольких дней (по дате документа) по цепочке заданий не проверяем. */

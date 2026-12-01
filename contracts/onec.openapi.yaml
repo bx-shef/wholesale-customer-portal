@@ -1424,6 +1424,32 @@ components:
         deliveryConfirmed:
           default: false
           type: boolean
+        lines:
+          maxItems: 1000
+          type: array
+          items:
+            type: object
+            properties:
+              itemGuid:
+                type: string
+                pattern: ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$
+              qty:
+                type: number
+                minimum: 0
+              price:
+                type: number
+              total:
+                type: number
+              cancelled:
+                default: false
+                type: boolean
+            required:
+              - itemGuid
+              - qty
+              - price
+              - total
+              - cancelled
+            additionalProperties: false
         changedAt:
           type: string
           format: date-time
@@ -1479,6 +1505,32 @@ components:
               deliveryConfirmed:
                 default: false
                 type: boolean
+              lines:
+                maxItems: 1000
+                type: array
+                items:
+                  type: object
+                  properties:
+                    itemGuid:
+                      type: string
+                      pattern: ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$
+                    qty:
+                      type: number
+                      minimum: 0
+                    price:
+                      type: number
+                    total:
+                      type: number
+                    cancelled:
+                      default: false
+                      type: boolean
+                  required:
+                    - itemGuid
+                    - qty
+                    - price
+                    - total
+                    - cancelled
+                  additionalProperties: false
               changedAt:
                 type: string
                 format: date-time

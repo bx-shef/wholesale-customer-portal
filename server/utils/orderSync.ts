@@ -21,7 +21,9 @@ import { MINSK_OFFSET_MIN, nextDelivery, type TripSchedule } from '../../shared/
 import type { DealStage, B24Orders } from '../services/b24Orders'
 import { OnecError } from '../services/onec'
 import type { ClientStore } from './clients'
-import { cityInText, dealClientName, sendToCrm, type OrderItem, type OrderStore } from './orders'
+import { cityInText, dealClientName, sendToCrm, type OrderItem, type OrderRowDb, type OrderStore } from './orders'
+import { lineChangesNote, onecLinesKey, type OnecLine } from '../../shared/orderLines'
+import { sumMoney } from '../../shared/vat'
 
 export interface OrderSyncDeps {
   orders: OrderStore
@@ -181,6 +183,7 @@ export async function syncOrders(deps: OrderSyncDeps): Promise<SyncSummary> {
 
   // 4. Сообщить в сделки то, что ещё не сообщено.
   summary.reported = await reportToCrm(deps, getStages)
+  summary.reported += await reportLineChanges(deps)
   return summary
 }
 
@@ -193,11 +196,43 @@ export function applyOnecStatuses(rows: OrderStatusRowT[], deps: Pick<OrderSyncD
     if (!order) continue
     deps.orders.setTrip(order.id, r.tripGuid)
     deps.orders.setDeliveryConfirmed(order.id, r.deliveryConfirmed === true)
+    if (r.lines) applyOnecLines(order, r.lines, deps.orders)
     if (!isForward(order.status, r.status)) continue
     deps.orders.applyStatus(order.id, r.status, r.shipmentDate, r.number, iso)
     applied++
   }
   return applied
+}
+
+/**
+ * Состав заказа из 1С (2797): записать, если изменился, и подготовить заметку в сделку. Первый
+ * состав сравнивается с заявкой: совпал — заметки нет; прошлый был — сравнение с ним.
+ */
+export function applyOnecLines(order: OrderRowDb, rows: NonNullable<OrderStatusRowT['lines']>, orders: Pick<OrderStore, 'setOnecLines'>): boolean {
+  const next: OnecLine[] = rows.map(l => ({ guid: l.itemGuid.toLowerCase(), qty: l.qty, price: l.price, total: l.total, cancelled: l.cancelled }))
+  const prev = order.onec_lines ? JSON.parse(order.onec_lines) as OnecLine[] : null
+  if (prev && onecLinesKey(prev) === onecLinesKey(next)) return false
+  const items = JSON.parse(order.items) as OrderItem[]
+  const note = lineChangesNote(items.map(i => ({ guid: i.guid, name: i.name, sku: i.sku, unit: i.unit, qty: i.qty, price: i.price })), prev, next)
+  const total = sumMoney(next.filter(l => !l.cancelled).map(l => l.total))
+  orders.setOnecLines(order.id, next, total, note ? neutralizeBb(note) : null)
+  return true
+}
+
+/** Заметки об изменении состава — в сделку; сбой CRM — повтор следующим кругом. */
+export async function reportLineChanges(deps: Pick<OrderSyncDeps, 'orders' | 'b24'>): Promise<number> {
+  let n = 0
+  for (const row of deps.orders.pendingLineNotes()) {
+    try {
+      await deps.b24.comment(row.deal_id!, row.lines_note!)
+      deps.orders.lineNoteReported(row.id, row.lines_note!)
+      n++
+    }
+    catch (e) {
+      console.error(`[orders:sync] line note ${row.id}: ${errKind(e)}`)
+    }
+  }
+  return n
 }
 
 /** Комментарий и закрытие сделки по статусу из базы. Каждая сделка — отдельно; сбой повторится. */

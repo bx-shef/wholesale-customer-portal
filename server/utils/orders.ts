@@ -12,6 +12,7 @@
  *   не создают двух сделок. Захват протухает через SENDING_STALE_MS — упавший процесс не держит
  *   заявку вечно; на этот случай страхует поиск сделки по ORIGIN_ID.
  */
+import type { OnecLine } from '../../shared/orderLines'
 import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import type { PriceT } from '../../shared/onec/schemas'
@@ -165,6 +166,11 @@ export interface OrderRowDb {
   crm_status: string | null
   checked_at: string | null
   attempts: number
+  /** Строки заказа 1С (JSON `OnecLine[]`) — состав после правок менеджера (2797). */
+  onec_lines?: string | null
+  onec_total?: number | null
+  /** Что изменилось в составе — ещё не написано в сделку. */
+  lines_note?: string | null
 }
 
 export interface OrderListRow {
@@ -182,6 +188,9 @@ export interface OrderListRow {
   tripGuid: string | null
   deliveryConfirmed: number
   items: OrderItem[]
+  /** Состав заказа в 1С (2797); `null` — 1С ещё не прислала, показываем заявку. */
+  onecLines: OnecLine[] | null
+  onecTotal: number | null
 }
 
 export const resendPauseMs = (attempts: number) => Math.min(2 ** Math.max(attempts - 1, 0), 60) * 60_000
@@ -230,11 +239,15 @@ export function createOrderStore(db: DatabaseSync) {
   const applyOnec = db.prepare('UPDATE order_request SET status = ?, shipment_date = ?, onec_number = ?, updated_at = ? WHERE id = ?')
   const setTrip = db.prepare('UPDATE order_request SET trip_guid = ? WHERE id = ? AND trip_guid IS NOT ?')
   const setConfirmed = db.prepare('UPDATE order_request SET delivery_confirmed = ? WHERE id = ?')
+  const setLines = db.prepare('UPDATE order_request SET onec_lines = ?, onec_total = ?, lines_note = COALESCE(?, lines_note) WHERE id = ?')
+  const lineNotes = db.prepare('SELECT * FROM order_request WHERE lines_note IS NOT NULL AND deal_id IS NOT NULL ORDER BY id LIMIT ?')
+  const clearNote = db.prepare('UPDATE order_request SET lines_note = NULL WHERE id = ? AND lines_note = ?')
   const DONE = DONE_STATUSES.map(s => `'${s}'`).join(', ')
   const countTabs = db.prepare(`SELECT SUM(CASE WHEN status IN (${DONE}) THEN 0 ELSE 1 END) AS active,
       SUM(CASE WHEN status IN (${DONE}) THEN 1 ELSE 0 END) AS done FROM order_request WHERE company_id = ?`)
   const listCols = `SELECT id, created_at AS createdAt, status, delivery_from AS deliveryFrom, delivery_to AS deliveryTo,
-      address_text AS address, total, currency, onec_number AS onecNumber, shipment_date AS shipmentDate, trip_guid AS tripGuid, delivery_confirmed AS deliveryConfirmed, items
+      address_text AS address, total, currency, onec_number AS onecNumber, shipment_date AS shipmentDate, trip_guid AS tripGuid, delivery_confirmed AS deliveryConfirmed, items,
+      onec_lines AS onecLines, onec_total AS onecTotal
     FROM order_request WHERE company_id = ?`
   const listTab = {
     active: db.prepare(`${listCols} AND status NOT IN (${DONE}) ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`),
@@ -312,11 +325,17 @@ export function createOrderStore(db: DatabaseSync) {
       applyOnec.run(status, shipmentDate, number, now, id)
     },
     failed(id: number, error: string, now: string) { setError.run(error.slice(0, 200), now, id) },
+    /** Состав заказа из 1С; `note` — что написать в сделку (null — прежняя заметка остаётся). */
+    setOnecLines(id: number, lines: OnecLine[], total: number, note: string | null) { setLines.run(JSON.stringify(lines), total, note, id) },
+    /** Изменения состава, ещё не написанные в сделку. */
+    pendingLineNotes(limit = 50): OrderRowDb[] { return lineNotes.all(limit) as unknown as OrderRowDb[] },
+    /** Заметка написана; изменилась за это время — остаётся до следующего круга. */
+    lineNoteReported(id: number, note: string) { clearNote.run(id, note) },
     list(companyId: number, limit = 20, offset = 0): OrderListRow[] {
       const lim = Math.min(Math.max(Math.trunc(limit) || 20, 1), 50)
       const off = Math.min(Math.max(Math.trunc(offset) || 0, 0), 100_000)
-      return (list.all(companyId, lim, off) as unknown as (Omit<OrderListRow, 'items'> & { items: string })[])
-        .map(r => ({ ...r, items: JSON.parse(r.items) as OrderItem[] }))
+      return (list.all(companyId, lim, off) as unknown as (Omit<OrderListRow, 'items' | 'onecLines'> & { items: string, onecLines: string | null })[])
+        .map(r => ({ ...r, items: JSON.parse(r.items) as OrderItem[], onecLines: r.onecLines ? JSON.parse(r.onecLines) as OnecLine[] : null }))
     },
     /** Счётчики вкладок «В работе» / «Выполненные» — только по компании (#153). */
     tabCounts(companyId: number): Record<OrderTab, number> {
@@ -327,8 +346,8 @@ export function createOrderStore(db: DatabaseSync) {
     listTab(companyId: number, tab: OrderTab, limit: number, offset: number): OrderListRow[] {
       const lim = Math.min(Math.max(Math.trunc(limit) || 20, 1), 50)
       const off = Math.min(Math.max(Math.trunc(offset) || 0, 0), 1_000_000)
-      return (listTab[tab].all(companyId, lim, off) as unknown as (Omit<OrderListRow, 'items'> & { items: string })[])
-        .map(r => ({ ...r, items: JSON.parse(r.items) as OrderItem[] }))
+      return (listTab[tab].all(companyId, lim, off) as unknown as (Omit<OrderListRow, 'items' | 'onecLines'> & { items: string, onecLines: string | null })[])
+        .map(r => ({ ...r, items: JSON.parse(r.items) as OrderItem[], onecLines: r.onecLines ? JSON.parse(r.onecLines) as OnecLine[] : null }))
     },
   }
 }

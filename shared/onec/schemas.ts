@@ -170,6 +170,11 @@ export const OrderStatusRow = z.object({
    * закрытию», расходный ордер «К отгрузке», задание на перевозку «Закрыто». Тогда клиенту — день приезда.
    */
   deliveryConfirmed: z.boolean().default(false),
+  /**
+   * Строки заказа в 1С сейчас (задача 2797): менеджер мог поменять количество, цену, состав.
+   * Цена — без НДС, `total` — итог строки с НДС. Нет поля — ЛК состав не трогает.
+   */
+  lines: z.array(z.object({ itemGuid: Guid, qty: z.number().nonnegative(), price: Money, total: Money, cancelled: z.boolean().default(false) })).max(1000).optional(),
   changedAt: DateTime,
 })
 

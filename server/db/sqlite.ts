@@ -206,6 +206,10 @@ export const MIGRATIONS: string[] = [
   `ALTER TABLE order_request ADD COLUMN delivery_confirmed INTEGER NOT NULL DEFAULT 0;`,
   // Упаковка товара для справки клиенту — «уп (12 шт)» из справочника упаковок 1С.
   `ALTER TABLE catalog_item ADD COLUMN pack_label TEXT NOT NULL DEFAULT '';`,
+  // Состав заказа из 1С после правок менеджера (задача 2797) и ещё не отправленная в сделку заметка.
+  `ALTER TABLE order_request ADD COLUMN onec_lines TEXT;
+   ALTER TABLE order_request ADD COLUMN onec_total REAL;
+   ALTER TABLE order_request ADD COLUMN lines_note TEXT;`,
 ]
 
 export function openDatabase(path: string): DatabaseSync {

@@ -372,6 +372,15 @@ describe('статусы по 1С: задание на перевозку и о�
     expect((await readOrderStatuses(fresh.client, new Date('2026-10-21T09:00:00Z')))[0]!.row.status).toBe('cancelled')
   })
 
+  it('состав заказа (2797): строки 1С в статусе, версия меняется от правки строк', async () => {
+    const lines = (qty: number) => ({ Document_ЗаказКлиента_Товары: [{ Ref_Key: G(77), LineNumber: '1', Номенклатура_Key: G(10), Количество: qty, Цена: 12.5, СуммаСНДС: 15 * qty, Отменено: false }] })
+    const a = (await run(doc, lines(3)))[0]!
+    expect(a.row.lines).toEqual([{ itemGuid: G(10), qty: 3, price: 12.5, total: 45, cancelled: false }])
+    const b = (await run(doc, lines(2)))[0]!
+    expect(b.version).not.toBe(a.version)
+    expect((await run(doc, lines(3)))[0]!.version).toBe(a.version)
+  })
+
   it('закрыт и все строки отменены — cancelled; не все или не закрыт — нет', async () => {
     const lines = (...off: boolean[]) => ({ Document_ЗаказКлиента_Товары: off.map(o => ({ Ref_Key: G(77), Отменено: o })) })
     const closed = { ...doc, Статус: 'Закрыт' }

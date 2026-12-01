@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { migrate } from '../server/db/sqlite'
 import { createClientStore } from '../server/utils/clients'
 import { createOrderStore, resendPauseMs, type OrderDraft } from '../server/utils/orders'
-import { applyOnecStatuses, deliveryDateFor, isForward, requestDay, reportToCrm, syncOrders, type OrderSyncDeps } from '../server/utils/orderSync'
+import { applyOnecStatuses, deliveryDateFor, isForward, reportLineChanges, requestDay, reportToCrm, syncOrders, type OrderSyncDeps } from '../server/utils/orderSync'
 import type { DealStage } from '../server/services/b24Orders'
 import type { OrderStatusRowT } from '../shared/onec/schemas'
 
@@ -215,6 +215,23 @@ describe('синхронизация заявок', () => {
       expect(applyOnecStatuses([status('shipped', { orderGuid: g(901) })], deps)).toBe(0)
       expect(applyOnecStatuses([status('shipped', { shipmentDate: '2026-10-16' })], deps)).toBe(1)
       expect(deps.orders.byId(id)).toMatchObject({ status: 'shipped', shipment_date: '2026-10-16', onec_order_guid: g(900) })
+    })
+
+    it('состав из 1С (2797): первый совпал — без заметки; правка — заметка в сделку один раз', async () => {
+      const id = await confirmed()
+      const row = deps.orders.byId(id)!
+      const items = JSON.parse(row.items) as { guid: string, qty: number, price: number }[]
+      const same = items.map(i => ({ itemGuid: i.guid, qty: i.qty, price: i.price, total: 1, cancelled: false }))
+      applyOnecStatuses([status('new', { lines: same })], deps)
+      expect(deps.orders.byId(id)).toMatchObject({ lines_note: null })
+      expect(deps.orders.byId(id)!.onec_lines).toBeTruthy()
+      deps.b24.comment.mockClear()
+      applyOnecStatuses([status('new', { lines: [{ ...same[0]!, qty: same[0]!.qty + 1 }, ...same.slice(1)] })], deps)
+      expect(deps.orders.byId(id)!.lines_note).toMatch(/^Заказ изменён в 1С: .*кол-во/)
+      expect(await reportLineChanges(deps)).toBe(1)
+      expect(deps.b24.comment).toHaveBeenCalledWith(501, expect.stringMatching(/^Заказ изменён в 1С/))
+      expect(deps.orders.byId(id)!.lines_note).toBeNull()
+      expect(await reportLineChanges(deps)).toBe(0)
     })
 
     it('только вперёд: старый статус не откатывает, закрытые не воскресают', async () => {
