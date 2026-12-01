@@ -128,7 +128,7 @@ export const Stock = z.object({
 export const OrderStatus = z.enum(['new', 'confirmed', 'assembled', 'shipped', 'delivered', 'cancelled'])
 
 export const OrderRequest = z.object({
-  /** ID сделки Б24: повтор с тем же externalId возвращает уже созданный заказ. */
+  /** Номер заявки ЛК (до 01.12.2026 — ID сделки Б24): повтор с тем же externalId возвращает уже созданный заказ. */
   externalId: z.string().min(1).max(64),
   clientGuid: Guid,
   contractGuid: Guid,
