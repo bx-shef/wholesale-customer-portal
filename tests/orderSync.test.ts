@@ -217,13 +217,16 @@ describe('синхронизация заявок', () => {
       expect(deps.orders.byId(id)).toMatchObject({ status: 'shipped', shipment_date: '2026-10-16', onec_order_guid: g(900) })
     })
 
-    it('состав из 1С (2797): первый совпал — без заметки; правка — заметка в сделку один раз', async () => {
+    it('состав из 1С (2797): первый — без заметки, даже если отличается; правка — заметка в сделку один раз', async () => {
       const id = await confirmed()
       const row = deps.orders.byId(id)!
       const items = JSON.parse(row.items) as { guid: string, qty: number, price: number }[]
       const same = items.map(i => ({ itemGuid: i.guid, qty: i.qty, price: i.price, total: 1, cancelled: false }))
-      applyOnecStatuses([status('new', { lines: same })], deps)
+      applyOnecStatuses([status('new', { lines: same.map(l => ({ ...l, qty: l.qty + 5 })) })], deps)
       expect(deps.orders.byId(id)).toMatchObject({ lines_note: null })
+      applyOnecStatuses([status('new', { lines: same })], deps)
+      expect(deps.orders.byId(id)!.lines_note).toMatch(/^Заказ изменён в 1С/)
+      expect(await reportLineChanges(deps)).toBe(1)
       expect(deps.orders.byId(id)!.onec_lines).toBeTruthy()
       deps.b24.comment.mockClear()
       applyOnecStatuses([status('new', { lines: [{ ...same[0]!, qty: same[0]!.qty + 1 }, ...same.slice(1)] })], deps)

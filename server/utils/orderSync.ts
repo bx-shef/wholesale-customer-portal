@@ -206,14 +206,15 @@ export function applyOnecStatuses(rows: OrderStatusRowT[], deps: Pick<OrderSyncD
 
 /**
  * Состав заказа из 1С (2797): записать, если изменился, и подготовить заметку в сделку. Первый
- * состав сравнивается с заявкой: совпал — заметки нет; прошлый был — сравнение с ним.
+ * состав — без заметки: иначе после выкатки в сделки ушли бы заметки по всем уже правленым
+ * заказам разом (отличие от заявки клиент и так видит в «Моих заявках»). Дальше — против прошлого.
  */
 export function applyOnecLines(order: OrderRowDb, rows: NonNullable<OrderStatusRowT['lines']>, orders: Pick<OrderStore, 'setOnecLines'>): boolean {
   const next: OnecLine[] = rows.map(l => ({ guid: l.itemGuid.toLowerCase(), qty: l.qty, price: l.price, total: l.total, cancelled: l.cancelled }))
   const prev = order.onec_lines ? JSON.parse(order.onec_lines) as OnecLine[] : null
   if (prev && onecLinesKey(prev) === onecLinesKey(next)) return false
   const items = JSON.parse(order.items) as OrderItem[]
-  const note = lineChangesNote(items.map(i => ({ guid: i.guid, name: i.name, sku: i.sku, unit: i.unit, qty: i.qty, price: i.price })), prev, next)
+  const note = prev ? lineChangesNote(items.map(i => ({ guid: i.guid, name: i.name, sku: i.sku, unit: i.unit, qty: i.qty, price: i.price })), prev, next) : null
   const total = sumMoney(next.filter(l => !l.cancelled).map(l => l.total))
   orders.setOnecLines(order.id, next, total, note ? neutralizeBb(note) : null)
   return true
