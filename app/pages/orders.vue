@@ -25,7 +25,11 @@ interface Order {
   /** Рейс из задания на перевозку 1С: формируется → к погрузке → отправлено → закрыто. */
   trip: { plannedStart: string, status: 'forming' | 'loading' | 'sent' | 'closed' } | null
   items: { guid: string, name: string, sku: string, qty: number, unit: string, price: number, vatRate: number }[]
+  /** Состав после правок менеджера в 1С (2797); `null` — без изменений, показываем заявку. */
+  lines: { guid: string, name: string, sku: string, unit: string, qty: number, price: number, total: number, change: 'same' | 'qty' | 'price' | 'qty_price' | 'added' | 'removed', wasQty: number | null, wasPrice: number | null }[] | null
 }
+/** Позиций в заказе: после правок менеджера — без снятых. */
+const positions = (o: Order) => (o.lines ? o.lines.filter(l => l.change !== 'removed').length : o.items.length)
 interface OrdersPage { items: Order[], tab: OrderTab, page: number, pageSize: number, total: number, counts: Record<OrderTab, number> }
 
 const headers = useRequestHeaders(['cookie'])
@@ -93,7 +97,7 @@ const date = (iso: string) => new Date(iso).toLocaleDateString('ru-RU', { timeZo
               <B24Badge :color="orderStatus(o.status).color" :label="orderStatus(o.status).label" />
             </div>
             <p class="text-sm">
-              {{ o.items.length }} {{ plural(o.items.length, 'позиция', 'позиции', 'позиций') }} на сумму <b class="whitespace-nowrap">{{ formatMoney(o.total, o.currency) }}</b>
+              {{ positions(o) }} {{ plural(positions(o), 'позиция', 'позиции', 'позиций') }} на сумму <b class="whitespace-nowrap">{{ formatMoney(o.total, o.currency) }}</b>
               <template v-if="o.onecNumber">
                 · заказ {{ o.onecNumber }}
               </template>
@@ -131,7 +135,42 @@ const date = (iso: string) => new Date(iso).toLocaleDateString('ru-RU', { timeZo
                   <B24Badge :color="i <= orderStepIndex(o.status) ? 'air-primary-success' : 'air-secondary'" :label="s.label" />
                 </li>
               </ol>
-              <table class="w-full text-sm tabular-nums">
+              <p v-if="o.lines" class="text-sm">
+                <B24Badge color="air-primary-warning" label="Состав изменён менеджером" />
+              </p>
+              <table v-if="o.lines" class="w-full text-sm tabular-nums">
+                <thead>
+                  <tr class="text-left text-xs text-(--ui-color-design-plain-na-content-secondary)">
+                    <th class="py-1 font-normal">
+                      Товар
+                    </th>
+                    <th class="py-1 pl-4 font-normal text-right whitespace-nowrap">
+                      Кол-во
+                    </th>
+                    <th class="py-1 pl-4 font-normal text-right whitespace-nowrap">
+                      Сумма
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="l in o.lines" :key="l.guid" class="border-t border-(--ui-color-divider-default)" :class="l.change === 'removed' ? 'line-through text-(--ui-color-design-plain-na-content-secondary)' : ''">
+                    <td class="py-1 pr-2">
+                      {{ l.name }}
+                      <span v-if="l.change === 'added'" class="text-xs text-(--ui-color-accent-main-success)"> · добавлен менеджером</span>
+                      <span v-else-if="l.change === 'removed'" class="text-xs"> · снят</span>
+                      <span v-else-if="l.wasPrice !== null" class="text-xs text-(--ui-color-design-plain-na-content-secondary)"> · цена изменена</span>
+                    </td>
+                    <td class="py-1 pl-4 text-right whitespace-nowrap">
+                      <span v-if="l.wasQty !== null && l.change !== 'removed'" class="text-xs line-through text-(--ui-color-design-plain-na-content-secondary)">{{ l.wasQty }}</span>
+                      {{ l.change === 'removed' ? l.wasQty : l.qty }} {{ l.unit }}
+                    </td>
+                    <td class="py-1 pl-4 text-right whitespace-nowrap">
+                      {{ l.change === 'removed' ? '—' : formatMoney(l.total, o.currency) }}
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+              <table v-else class="w-full text-sm tabular-nums">
                 <thead>
                   <tr class="text-left text-xs text-(--ui-color-design-plain-na-content-secondary)">
                     <th class="py-1 font-normal">
@@ -166,7 +205,7 @@ const date = (iso: string) => new Date(iso).toLocaleDateString('ru-RU', { timeZo
                 </tbody>
               </table>
               <p class="text-xs text-(--ui-color-design-plain-na-content-secondary)">
-                Цены с НДС по договору на момент заявки. Счёт и оплату ведёт менеджер.
+                {{ o.lines ? 'Состав и суммы с НДС — по заказу в 1С.' : 'Цены с НДС по договору на момент заявки.' }} Счёт и оплату ведёт менеджер.
               </p>
             </template>
           </div>

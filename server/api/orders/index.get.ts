@@ -1,6 +1,7 @@
 import { nextDelivery } from '../../../shared/delivery'
 import { cityInText } from '../../utils/orders'
 import { ordersPage } from '../../../shared/orderList'
+import { hasLineChanges, mergeOrderLines } from '../../../shared/orderLines'
 
 // «Мои заявки» — только компании из сессии, новые сверху, по вкладкам и страницам (#153). Рейс — из заданий на перевозку 1С.
 export default defineEventHandler(async (event) => {
@@ -12,13 +13,17 @@ export default defineEventHandler(async (event) => {
   let schedules: Awaited<ReturnType<typeof cachedSchedules>> | null = null
   if (rows.some(r => r.deliveryConfirmed)) schedules = await cachedSchedules().catch(() => null)
   const now = new Date()
-  const items = rows.map(({ tripGuid, deliveryConfirmed, ...o }) => {
+  const items = rows.map(({ tripGuid, deliveryConfirmed, onecLines, onecTotal, ...o }) => {
+    // Состав из 1С после правок менеджера (2797): строки заявки с отметками и добавленные; названия
+    // добавленных — из каталога. 1С ещё не прислала — показываем заявку как есть.
+    const lines = onecLines ? mergeOrderLines(o.items, onecLines, (g) => { const it = ctx.store.item(g); return it ? { name: it.name, sku: it.sku, unit: it.unit } : undefined }) : null
+    const changed = lines ? hasLineChanges(lines) : false
     const trip = tripGuid ? delivery.trip(tripGuid) : null
     // Заказ уже собран и в закрытом рейсе — отсечка приёма заявок не важна: ближайший день графика, включая сегодня.
     const days = schedules?.map(s => ({ ...s, cutoffDaysBefore: 0, cutoffMinutes: 1439 }))
     const slot = deliveryConfirmed && days ? nextDelivery(days, [cityInText(days, o.address)], now) : null
     // Клиенту — дата и статус рейса, без машины и номера задания: это внутреннее у поставщика.
-    return { ...o, trip: trip ? { plannedStart: trip.plannedStart, status: trip.status } : null, confirmedDate: slot?.date ?? null }
+    return { ...o, total: changed && onecTotal !== null ? onecTotal : o.total, lines: changed ? lines : null, trip: trip ? { plannedStart: trip.plannedStart, status: trip.status } : null, confirmedDate: slot?.date ?? null }
   })
   return { items, ...pageInfo }
 })
