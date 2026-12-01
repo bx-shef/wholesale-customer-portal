@@ -67,7 +67,8 @@ export function paymentTermsOf(stages: PaymentStageRow[] | undefined): { days: n
     if (kind.startsWith('Кредит')) {
       days = Math.max(days, shift)
       const from = COUNT_FROM[(s.ВариантОтсчета ?? '').trim()] ?? 'от даты отгрузки'
-      parts.push(shift > 0 ? `${share}отсрочка ${shift} дн. ${from}` : `${share}оплата при отгрузке`)
+      // «Оплата при отгрузке» — только кредит со сдвигом 0; прочие варианты кредита (по датам) — отсрочка по графику.
+      parts.push(shift > 0 ? `${share}отсрочка ${shift} дн. ${from}` : kind === 'КредитСдвиг' ? `${share}оплата при отгрузке` : `${share}отсрочка по графику`)
     }
     else if (kind.startsWith('Аванс') || kind.startsWith('Предоплата')) parts.push(`${share}предоплата`)
   }
