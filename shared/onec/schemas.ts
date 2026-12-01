@@ -40,6 +40,10 @@ export const Contract = z.object({
   date: DateOnly,
   priceTypeGuid: Guid,
   paymentDelayDays: z.number().int().nonnegative(),
+  /** Условия оплаты соглашения текстом («Отсрочка 35 дн. от даты отгрузки»); пусто — не известны. */
+  paymentTerms: z.string().default(''),
+  /** Минимальная сумма заказа по соглашению (с НДС, в валюте соглашения); 0 — без ограничения. */
+  minOrderSum: Money.nonnegative().default(0),
   creditLimit: Money,
   debt: Money,
   currency: Currency,

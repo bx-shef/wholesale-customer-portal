@@ -39,6 +39,7 @@ export interface AgreementForOrder {
   Склад_Key?: string
   ВидЦен_Key?: string
   ХозяйственнаяОперация?: string
+  ФормаОплаты?: string
   DeletionMark?: boolean
   Статус?: string
   ДатаНачалаДействия?: string
@@ -52,6 +53,8 @@ export interface OrderRefs {
   zone: string | null
   /** Основной менеджер партнёра: без него 1С ставит в заказ автора — служебного пользователя REST. */
   manager?: string | null
+  /** «Порядок расчётов» договора (в форме 1С — «Детализация расчётов»): по заказам, по накладным… */
+  settlement?: string | null
   address: string
   vat: Map<string, string>
 }
@@ -103,6 +106,8 @@ export function orderBody(o: z.infer<typeof OrderRequest>, refs: OrderRefs, now:
       Менеджер_Key: refs.manager,
     }),
     ХозяйственнаяОперация: a.ХозяйственнаяОперация || DEFAULT_OPERATION,
+    ...(refs.settlement ? { ПорядокРасчетов: refs.settlement } : {}),
+    ...(a.ФормаОплаты?.trim() ? { ФормаОплаты: a.ФормаОплаты.trim() } : {}),
     // Прайс 1С — без НДС (замечание клиента 2026-11-10): налог сверху, суммы строк — как считает 1С.
     ЦенаВключаетНДС: false,
     ДатаОтгрузки: shipment,
@@ -221,10 +226,13 @@ const one = async <T>(client: ODataClient, set: string, filter: string, select: 
 export async function resolveOrderRefs(client: ODataClient, o: z.infer<typeof OrderRequest>, opts: { warehouseNames: string[], today: string }): Promise<OrderRefs> {
   const partner = assertGuid(o.clientGuid).toLowerCase()
   const agreement = await one<AgreementForOrder>(client, 'Catalog_СоглашенияСКлиентами', `Ref_Key eq guid'${assertGuid(o.contractGuid)}'`,
-    'Ref_Key,Партнер_Key,Валюта_Key,Договор_Key,Организация_Key,Склад_Key,ВидЦен_Key,ХозяйственнаяОперация,DeletionMark,Статус,ДатаНачалаДействия,ДатаОкончанияДействия')
+    'Ref_Key,Партнер_Key,Валюта_Key,Договор_Key,Организация_Key,Склад_Key,ВидЦен_Key,ХозяйственнаяОперация,ФормаОплаты,DeletionMark,Статус,ДатаНачалаДействия,ДатаОкончанияДействия')
   // Соглашение чужого клиента — отказ: заказ ушёл бы по чужим условиям.
   if (!agreement || ref(agreement.Партнер_Key) !== partner) throw new OnecError('contract', '1C OData order: agreement does not belong to the client')
   if (!agreementActive(agreement, opts.today)) throw new OnecError('contract', '1C OData order: agreement is not active')
+  // Детализация расчётов — из договора соглашения (ТЗ клиента 26.11); договора нет — 1С решит сама.
+  const contractKey = ref(agreement.Договор_Key)
+  const dog = contractKey ? await one<{ ПорядокРасчетов?: string }>(client, 'Catalog_ДоговорыКонтрагентов', `Ref_Key eq guid'${contractKey}'`, 'Ref_Key,ПорядокРасчетов') : null
   const cps = await client.list<{ Ref_Key: string, DeletionMark?: boolean }>('Catalog_Контрагенты', { $select: 'Ref_Key,DeletionMark', $filter: `Партнер_Key eq guid'${partner}'` })
   const counterparty = cps.find(c => !c.DeletionMark)?.Ref_Key
   if (!counterparty) throw new OnecError('contract', '1C OData order: client has no counterparty')
@@ -252,7 +260,7 @@ export async function resolveOrderRefs(client: ODataClient, o: z.infer<typeof Or
   }
   const missing = items.filter(g => !found.has(g))
   if (missing.length) throw new OnecError('contract', `1C OData order: items not found: ${missing.length}`)
-  return { agreement, counterparty, warehouse, zone: ref(p?.ЗонаДоставки_Key), manager: ref(p?.ОсновнойМенеджер_Key), address: (row.Представление ?? '').trim(), vat }
+  return { agreement, counterparty, warehouse, zone: ref(p?.ЗонаДоставки_Key), manager: ref(p?.ОсновнойМенеджер_Key), settlement: (dog?.ПорядокРасчетов ?? '').trim() || null, address: (row.Представление ?? '').trim(), vat }
 }
 
 /**

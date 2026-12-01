@@ -222,6 +222,8 @@ function newClient(state: MockState, name: string | undefined, now: number): Cli
     date: new Date(now).toISOString().slice(0, 10),
     priceTypeGuid: data.priceTypes[0]!.guid,
     paymentDelayDays: 14,
+    paymentTerms: 'Отсрочка 14 дн. от даты отгрузки',
+    minOrderSum: 0,
     creditLimit: 5000,
     debt: 0,
     currency: 'BYN',

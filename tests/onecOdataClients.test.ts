@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { describe, expect, it } from 'vitest'
 import { migrate } from '../server/db/sqlite'
 import { ODataClient } from '../server/services/onecOdata'
-import { addressGuid, agreementActive, emptyClientStats, mapClients, readClientSources, readClientSourcesFor, type ClientSources } from '../server/services/onecOdataClients'
+import { addressGuid, agreementActive, emptyClientStats, mapClients, paymentTermsOf, readClientSources, readClientSourcesFor, type ClientSources } from '../server/services/onecOdataClients'
 import { minskDay, OdataOnec } from '../server/services/onecOdataSource'
 import { sqliteVersionStore } from '../server/utils/odataVersions'
 import { Client } from '../shared/onec/schemas'
@@ -379,5 +379,23 @@ describe('отбор «или» пачками по длине адреса (с�
     for (const p of parts) expect(encodeURIComponent(p).length).toBeLessThanOrEqual(FILTER_MAX_ENCODED)
     expect(parts.join(' or ')).toBe(terms.join(' or '))
     expect(orFilters([])).toEqual([])
+  })
+})
+
+describe('paymentTermsOf', () => {
+  it('кредит со сдвигом — отсрочка в днях и текст (как у «Зоровавель», боевая 1С 2026-12-01)', () => {
+    expect(paymentTermsOf([{ ВариантОплаты: 'КредитСдвиг', Сдвиг: '35', ПроцентПлатежа: 100, ВариантОтсчета: 'ОтДатыОтгрузки' }])).toEqual({ days: 35, text: 'Отсрочка 35 дн. от даты отгрузки' })
+  })
+  it('предоплата частью и кредит — оба этапа, отсрочка по кредиту', () => {
+    expect(paymentTermsOf([{ ВариантОплаты: 'АвансДоОбеспечения', ПроцентПлатежа: 30 }, { ВариантОплаты: 'КредитСдвиг', Сдвиг: 10, ПроцентПлатежа: 70 }]))
+      .toEqual({ days: 10, text: '30% — предоплата; 70% — отсрочка 10 дн. от даты отгрузки' })
+  })
+  it('кредит без сдвига: КредитСдвиг 0 — при отгрузке, по датам — отсрочка по графику', () => {
+    expect(paymentTermsOf([{ ВариантОплаты: 'КредитСдвиг', Сдвиг: 0 }]).text).toBe('Оплата при отгрузке')
+    expect(paymentTermsOf([{ ВариантОплаты: 'КредитПоДатам' }]).text).toBe('Отсрочка по графику')
+  })
+  it('этапов нет — пусто, а не «без отсрочки»', () => {
+    expect(paymentTermsOf(undefined)).toEqual({ days: 0, text: '' })
+    expect(paymentTermsOf([])).toEqual({ days: 0, text: '' })
   })
 })

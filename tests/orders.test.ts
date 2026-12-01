@@ -148,6 +148,13 @@ describe('заявка', () => {
     expect(good.lines.map(l => l.grossPrice)).toEqual([3, 12])
   })
 
+  it('минимальная сумма соглашения: итог меньше — заявку не пускаем, ровно или больше — можно', async () => {
+    const lines = [{ guid: g(1), qty: 10 }, { guid: g(2), qty: 3 }]
+    expect(await quoteCart(lines, deps.store, ok, deps.prices, 'stock', 66.01)).toMatchObject({ ok: false, total: 66, minOrderSum: 66.01 })
+    expect(await quoteCart(lines, deps.store, ok, deps.prices, 'stock', 66)).toMatchObject({ ok: true, minOrderSum: 66 })
+    expect(await quoteCart(lines, deps.store, ok, deps.prices)).toMatchObject({ ok: true, minOrderSum: 0 })
+  })
+
   it('товара нет в наличии — строка с проблемой, заявку не пускаем', async () => {
     const q = await quoteCart([{ guid: g(2), qty: 1 }, { guid: g(3), qty: 1 }], deps.store, ok, deps.prices)
     expect(q.lines.map(l => l.problem)).toEqual([null, 'out_of_stock'])

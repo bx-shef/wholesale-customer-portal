@@ -13,7 +13,7 @@ useHead({ title: 'Корзина' })
 const stockMode = useStockMode()
 
 interface QuoteLine { guid: string, sku: string, name: string, unit: string, packQty: number, minQty: number, available: number, qty: number, suggestedQty: number, price: number | null, grossPrice: number | null, currency: string | null, total: number, problem: 'not_found' | 'no_price' | 'bad_qty' | 'out_of_stock' | 'over_stock' | 'below_min' | null }
-interface Quote { lines: QuoteLine[], total: number, currency: string | null, priceStatus: 'ok' | 'no-contract' | 'unavailable', ok: boolean }
+interface Quote { lines: QuoteLine[], total: number, currency: string | null, priceStatus: 'ok' | 'no-contract' | 'unavailable', minOrderSum?: number, ok: boolean }
 interface Address { guid: string, label: string, city: string, slot: { arrivalFrom: string, arrivalTo: string, cutoffAt: string } | null, slotStatus: 'ok' | 'unavailable' }
 
 const headers = useRequestHeaders(['cookie'])
@@ -161,6 +161,8 @@ async function submit() {
           <B24Alert v-if="quoteFailed" color="air-primary-alert" title="Не удалось пересчитать корзину" description="Проверьте связь и обновите страницу." />
           <B24Alert v-else-if="quote?.priceStatus === 'unavailable'" color="air-primary-warning" title="Цены временно недоступны" description="Отправить заявку можно, когда ответит учётная система. Обновите страницу через минуту." />
           <B24Alert v-else-if="quote?.priceStatus === 'no-contract'" color="air-primary-warning" title="Договор не подключён" description="Обратитесь к менеджеру — после подключения можно будет отправлять заявки." />
+          <!-- Минимальная сумма заказа — по соглашению (ТЗ клиента 26.11). -->
+          <B24Alert v-else-if="quote && quote.currency && (quote.minOrderSum ?? 0) > quote.total" color="air-primary-warning" :title="`Минимальная сумма заказа — ${formatMoney(quote.minOrderSum!, quote.currency)}`" :description="`Добавьте товаров ещё на ${formatMoney(Math.round((quote.minOrderSum! - quote.total) * 100) / 100, quote.currency)}.`" />
 
           <BuildLoader v-if="!quote && !quoteFailed" title="Пересчитываем корзину по вашему договору…" />
 

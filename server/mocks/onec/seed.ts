@@ -116,6 +116,8 @@ export function generateSeed(seed = 1, demoClients: string[] = [], demoChangedAt
       date: at(i * 3).slice(0, 10),
       priceTypeGuid: priceTypes[i % priceTypes.length]!.guid,
       paymentDelayDays: [0, 14, 30][i % 3]!,
+      paymentTerms: ['Предоплата', 'Отсрочка 14 дн. от даты отгрузки', 'Отсрочка 30 дн. от даты отгрузки'][i % 3]!,
+      minOrderSum: i === 0 ? 100 : 0,
       creditLimit: round2(5000 + i * 2500),
       debt: round2(rand() * 3000),
       currency: 'BYN',
