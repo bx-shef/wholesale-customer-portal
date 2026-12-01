@@ -1,12 +1,18 @@
-<!-- Профиль: договор из 1С и менеджер — «Позвонить» открывает звонилку телефона. -->
+<!-- Профиль: соглашение (выбор), договор из 1С и менеджер — «Позвонить» открывает звонилку телефона. -->
 <script setup lang="ts">
 import { SUPPLIER } from '~~/shared/supplier'
 useHead({ title: 'Профиль' })
 
-const { data, error } = await useFetch('/api/profile', { headers: useRequestHeaders(['cookie']) })
+const { data, error, refresh } = await useFetch('/api/profile', { headers: useRequestHeaders(['cookie']) })
 if (error.value?.statusCode === 401) await navigateTo('/login')
 
+// Соглашение (#46, замечание клиента 26.11): выбор здесь же, а не только в корзине — по нему цены
+// в каталоге, заявка и договор в карточке ниже.
+const { items: contractItems, guid: contractGuid, error: contractError } = useContractChoice(refresh)
+
 const money = formatMoney
+// Длинные названия соглашений переносятся, как в корзине.
+const WRAP_SELECT = { base: 'h-auto min-h-9 py-1.5 pe-9 whitespace-normal', value: 'whitespace-normal break-words text-start', viewport: 'w-[min(32rem,calc(100vw-2rem))]', item: 'h-auto min-h-9 py-1.5 whitespace-normal', itemLabel: 'whitespace-normal break-words' }
 // Реквизиты поставщика — константа (shared/supplier.ts), без запросов в портал.
 const supplier = SUPPLIER
 const showAllAccounts = ref(false)
@@ -65,6 +71,13 @@ async function requestCallback() {
                 Договор
               </h2>
             </template>
+            <B24FormField v-if="contractItems.length > 1" label="Соглашение" description="По выбранному соглашению — цены в каталоге и заявки." class="mb-3">
+              <B24Select v-model="contractGuid" :items="contractItems" class="w-full min-w-0 max-w-full" :b24ui="WRAP_SELECT" />
+            </B24FormField>
+            <p v-else-if="contractItems.length === 1" class="text-sm mb-3">
+              <span class="text-description">Соглашение:</span> {{ contractItems[0]!.label }}
+            </p>
+            <B24Alert v-if="contractError" color="air-primary-alert" :title="contractError" class="mb-3" />
             <dl v-if="data.contract" class="grid grid-cols-2 gap-2 text-sm">
               <dt>Номер</dt><dd>{{ data.contract.number }} от {{ date(data.contract.date) }}</dd>
               <!-- Отсрочку и задолженность 1С по OData пока не отдаёт (приходят нулями): ноль не показываем,

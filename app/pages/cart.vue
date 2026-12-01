@@ -2,7 +2,6 @@
 <script setup lang="ts">
 import CartIcon from '@bitrix24/b24icons-vue/outline/ProductIcon'
 import { COMMENT_MAX, isUnavailableProblem, maxOrderQty } from '~~/shared/cart'
-import type { ClientDataResponse } from '~~/shared/clientData'
 import { formatCutoff, formatSlot } from '~~/shared/delivery'
 
 /** Как `NEW_ADDRESS_MAX` на сервере (server/utils/orders.ts). */
@@ -74,29 +73,7 @@ onMounted(refresh)
 watch(cart.lines, refresh, { deep: true })
 
 // Соглашение заявки (#46): у клиента их может быть несколько, цены — по выбранному.
-const clientData = useState<ClientDataResponse | null>('client-data', () => null)
-const contractItems = computed(() => (clientData.value?.contracts ?? []).map(c => ({ label: c.label, value: c.guid })))
-const contractGuid = ref(clientData.value?.selected ?? '')
-watch(() => clientData.value?.selected, (v) => { if (v && !contractGuid.value) contractGuid.value = v })
-const contractError = ref('')
-async function chooseContract(guid: string) {
-  if (!guid || guid === clientData.value?.selected) return
-  contractError.value = ''
-  try {
-    const r = await $fetch<{ selected: string | null }>('/api/contract', { method: 'POST', body: { guid } })
-    if (clientData.value) clientData.value = { ...clientData.value, selected: r.selected }
-    // Сохранённый без сети каталог — с ценами прежнего соглашения: стираем и привязываем заново.
-    const companyId = useNuxtData<{ company: { id: number } }>('me').data.value?.company.id
-    await clearCatalogCache()
-    if (companyId) setCacheCompany(companyId)
-    await refresh()
-  }
-  catch {
-    contractError.value = 'Не удалось сменить соглашение. Повторите.'
-    contractGuid.value = clientData.value?.selected ?? ''
-  }
-}
-watch(contractGuid, chooseContract)
+const { items: contractItems, guid: contractGuid, error: contractError } = useContractChoice(refresh)
 
 const comment = ref('')
 const sending = ref(false)
