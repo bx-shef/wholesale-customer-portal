@@ -5,7 +5,7 @@
  * 1. Досылка: заявка без сделки (CRM упала, клиент закрыл вкладку) уходит в CRM сама; пауза между
  *    попытками растёт до часа.
  * 2. Подтверждение: менеджер перевёл сделку из первой рабочей стадии воронки «Заявки ЛК» в любую
- *    другую рабочую — заявка уходит заказом в 1С (`externalId` = ID сделки, повтор возвращает тот
+ *    другую рабочую — заявка уходит заказом в 1С (`externalId` = номер заявки ЛК, тот же, что клиент видит в «Моих заявках»; повтор возвращает тот
  *    же заказ). Дата доставки пересчитывается на момент подтверждения (§8: успели до отсечки —
  *    ближайший рейс, нет — следующий). Сделка проиграна или удалена — заявка отменена, в 1С ничего.
  *    Сделки проверяются по кругу (давно не проверенные — первыми), не больше 50 за запуск.
@@ -152,7 +152,7 @@ export async function syncOrders(deps: OrderSyncDeps): Promise<SyncSummary> {
         const from = slot?.arrivalFrom ?? null
         const items = JSON.parse(row.items) as OrderItem[]
         const created = await deps.createOnecOrder({
-          externalId: String(row.deal_id),
+          externalId: String(row.id),
           clientGuid: row.client_guid,
           contractGuid: row.contract_guid,
           deliveryAddressGuid: addressGuid,

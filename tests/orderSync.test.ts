@@ -133,11 +133,11 @@ describe('синхронизация заявок', () => {
       expect(deps.createOnecOrder.mock.calls[0]![0]).toMatchObject({ deliveryAddressGuid: g(301), deliveryAddressText: 'г. Брест, ул. Новая, 5' })
     })
 
-    it('подтверждена — заказ в 1С с externalId = ID сделки, один раз', async () => {
+    it('подтверждена — заказ в 1С с externalId = номер заявки ЛК (не ID сделки), один раз', async () => {
       const id = await confirmed()
       expect(deps.createOnecOrder).toHaveBeenCalledTimes(1)
       expect(deps.createOnecOrder.mock.calls[0]![0]).toMatchObject({
-        externalId: '501', clientGuid: g(100), contractGuid: g(200), deliveryAddressGuid: g(300), comment: 'к', items: [{ itemGuid: g(1), qty: 2, price: 5, vatRate: 20 }],
+        externalId: String(id), clientGuid: g(100), contractGuid: g(200), deliveryAddressGuid: g(300), comment: 'к', items: [{ itemGuid: g(1), qty: 2, price: 5, vatRate: 20 }],
       })
       expect(deps.orders.byId(id)).toMatchObject({ status: 'new', onec_order_guid: g(900), onec_number: 'ЛК-1' })
       await syncOrders(deps)
