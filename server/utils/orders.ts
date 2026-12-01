@@ -54,6 +54,8 @@ export interface Quote {
   total: number
   currency: string | null
   priceStatus: ClientPricing['status']
+  /** Минимальная сумма заказа по соглашению (0 — нет); итог меньше — заявку не отправить. */
+  minOrderSum: number
   ok: boolean
 }
 
@@ -72,7 +74,7 @@ export function parseCartLines(body: unknown): CartLineInput[] {
   return [...byGuid].map(([guid, qty]) => ({ guid, qty }))
 }
 
-export async function quoteCart(lines: CartLineInput[], store: CatalogStore, pricing: ClientPricing, prices: PriceSource, mode: StockMode = 'stock'): Promise<Quote> {
+export async function quoteCart(lines: CartLineInput[], store: CatalogStore, pricing: ClientPricing, prices: PriceSource, mode: StockMode = 'stock', minOrderSum = 0): Promise<Quote> {
   const items = lines.map(l => ({ input: l, item: store.item(l.guid) }))
   const known = items.filter(i => i.item).map(i => i.item!.guid)
   let priceMap = new Map<string, PriceT>()
@@ -114,7 +116,8 @@ export async function quoteCart(lines: CartLineInput[], store: CatalogStore, pri
     // Валюта договора одна; две валюты в одной заявке — не складываем, а не пускаем дальше.
     currency: currencies.size === 1 ? [...currencies][0]! : null,
     priceStatus,
-    ok: out.length > 0 && out.every(l => !l.problem) && currencies.size === 1 && priceStatus === 'ok',
+    minOrderSum,
+    ok: out.length > 0 && out.every(l => !l.problem) && currencies.size === 1 && priceStatus === 'ok' && total >= minOrderSum,
   }
 }
 
@@ -416,7 +419,7 @@ export async function submitOrder(
   const existing = deps.orders.get(input.requestId)
   if (existing && existing.company_id !== session.companyId) return { ok: false, status: 400, error: 'bad_request' }
 
-  const quote = await quoteCart(input.lines, deps.store, pricing, deps.prices, deps.stockMode)
+  const quote = await quoteCart(input.lines, deps.store, pricing, deps.prices, deps.stockMode, contract.minOrderSum ?? 0)
   if (!quote.ok) return { ok: false, status: quote.priceStatus === 'unavailable' ? 503 : 422, error: 'cart_invalid', quote }
 
   // Рейс — подсказка клиенту и менеджеру, а не условие: сбой «Рейсов» заявку не останавливает.

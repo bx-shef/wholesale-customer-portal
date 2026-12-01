@@ -82,7 +82,9 @@ async function requestCallback() {
               <dt>Номер</dt><dd>{{ data.contract.number }} от {{ date(data.contract.date) }}</dd>
               <!-- Отсрочку и задолженность 1С по OData пока не отдаёт (приходят нулями): ноль не показываем,
                    иначе клиент читает «отсрочки нет, долга нет» как факт. -->
-              <template v-if="data.contract.paymentDelayDays > 0"><dt>Отсрочка</dt><dd>{{ data.contract.paymentDelayDays }} дн.</dd></template>
+              <template v-if="data.contract.paymentTerms"><dt>Условия оплаты</dt><dd>{{ data.contract.paymentTerms }}</dd></template>
+              <template v-else-if="data.contract.paymentDelayDays > 0"><dt>Отсрочка</dt><dd>{{ data.contract.paymentDelayDays }} дн.</dd></template>
+              <template v-if="data.contract.minOrderSum > 0"><dt>Минимальная сумма заказа</dt><dd>{{ money(data.contract.minOrderSum, data.contract.currency) }}</dd></template>
               <template v-if="data.contract.creditLimit > 0"><dt>Кредитный лимит</dt><dd>{{ money(data.contract.creditLimit, data.contract.currency) }}</dd></template>
               <template v-if="data.contract.debt > 0"><dt>Задолженность</dt><dd>{{ money(data.contract.debt, data.contract.currency) }}</dd></template>
             </dl>

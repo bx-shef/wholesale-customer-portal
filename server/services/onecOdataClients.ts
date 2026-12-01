@@ -38,10 +38,41 @@ export interface AgreementRow {
   ВидЦен_Key?: string
   Валюта_Key?: string
   Договор_Key?: string
+  МинимальнаяСуммаЗаказа?: number
+  ФормаОплаты?: string
+  /** Табличная часть: этапы оплаты (замер боевой публикации 2026-12-01). */
+  ЭтапыГрафикаОплаты?: PaymentStageRow[]
   /** Само соглашение типовое (замер публикации 2026-11-13). */
   Типовое?: boolean
   /** Поле «Типовое соглашение» — ссылка на типовое: у индивидуального пустая. */
   Соглашение_Key?: string
+}
+
+export interface PaymentStageRow { ВариантОплаты?: string, Сдвиг?: string | number, ПроцентПлатежа?: number, ВариантОтсчета?: string }
+
+const COUNT_FROM: Record<string, string> = { ОтДатыОтгрузки: 'от даты отгрузки', ОтДатыЗаказа: 'от даты заказа', ОтДатыСогласования: 'от даты согласования' }
+
+/**
+ * Условия оплаты соглашения для клиента: отсрочка в днях (наибольший сдвиг кредитных этапов) и
+ * текст. Этапов нет — `{ days: 0, text: '' }`: в профиле условия не показываем, а не пишем «без отсрочки».
+ */
+export function paymentTermsOf(stages: PaymentStageRow[] | undefined): { days: number, text: string } {
+  const parts: string[] = []
+  let days = 0
+  for (const s of stages ?? []) {
+    const kind = (s.ВариантОплаты ?? '').trim()
+    const shift = Math.max(0, Math.trunc(Number(s.Сдвиг) || 0))
+    const pct = Number(s.ПроцентПлатежа) || 0
+    const share = pct > 0 && pct < 100 ? `${pct}% — ` : ''
+    if (kind.startsWith('Кредит')) {
+      days = Math.max(days, shift)
+      const from = COUNT_FROM[(s.ВариантОтсчета ?? '').trim()] ?? 'от даты отгрузки'
+      parts.push(shift > 0 ? `${share}отсрочка ${shift} дн. ${from}` : `${share}оплата при отгрузке`)
+    }
+    else if (kind.startsWith('Аванс') || kind.startsWith('Предоплата')) parts.push(`${share}предоплата`)
+  }
+  const text = parts.join('; ')
+  return { days, text: text ? text[0]!.toUpperCase() + text.slice(1) : '' }
 }
 
 export interface ContractRow { Ref_Key: string, Номер?: string, Дата?: string, ДопустимаяСуммаЗадолженности?: number }
@@ -197,6 +228,7 @@ function pickContracts(active: AgreementRow[], contracts: Map<string, ContractRo
   const when = (a: AgreementRow) => `${day(a.ДатаНачалаДействия)}|${day(a.Дата)}`
   return [...usable].sort((x, y) => when(y).localeCompare(when(x)) || x.Ref_Key.toLowerCase().localeCompare(y.Ref_Key.toLowerCase())).map((a) => {
     const contract = ref(a.Договор_Key) ? contracts.get(ref(a.Договор_Key)!) : undefined
+    const terms = paymentTermsOf(a.ЭтапыГрафикаОплаты)
     return {
       guid: a.Ref_Key.toLowerCase(),
       name: (a.Description ?? '').trim(),
@@ -204,8 +236,9 @@ function pickContracts(active: AgreementRow[], contracts: Map<string, ContractRo
       // Дата обязательна в контракте; пустые у 1С — «0001-01-01», тогда начало действия или договор.
       date: day(a.Дата) || day(a.ДатаНачалаДействия) || day(contract?.Дата) || '2000-01-01',
       priceTypeGuid: ref(a.ВидЦен_Key)!,
-      // Отсрочка — в табличной части «Этапы графика оплаты», её пока не читаем (docs/onec-odata.md).
-      paymentDelayDays: 0,
+      paymentDelayDays: terms.days,
+      paymentTerms: terms.text,
+      minOrderSum: Math.max(0, money(a.МинимальнаяСуммаЗаказа)),
       creditLimit: money(contract?.ДопустимаяСуммаЗадолженности),
       // Долг — в регистре расчётов, он ещё не опубликован.
       debt: 0,
@@ -243,7 +276,7 @@ export async function listAll<T>(client: ODataClient, set: string, query: Record
   throw new OnecError('contract', `1C OData ${set}: more than ${maxPages} pages`)
 }
 
-const AGREEMENT_FIELDS = 'Ref_Key,Description,DeletionMark,Партнер_Key,Статус,Номер,Дата,ДатаНачалаДействия,ДатаОкончанияДействия,ВидЦен_Key,Валюта_Key,Договор_Key'
+const AGREEMENT_FIELDS = 'Ref_Key,Description,DeletionMark,Партнер_Key,Статус,Номер,Дата,ДатаНачалаДействия,ДатаОкончанияДействия,ВидЦен_Key,Валюта_Key,Договор_Key,МинимальнаяСуммаЗаказа,ЭтапыГрафикаОплаты'
 let typicalFieldWarned = false
 
 /** Поля `Типовое`/`Соглашение_Key` не прочитались в последнем чтении — для «Состояния системы». */

@@ -57,6 +57,14 @@ describe('заказ по OData: тело документа', () => {
     expect((b.Товары as object[])[0]).toMatchObject({ LineNumber: '1', Номенклатура_Key: G(10), Количество: 3, Цена: 12.5, Сумма: 37.5, СтавкаНДС_Key: G(90), ВидЦены_Key: G(30) })
   })
 
+  it('порядок расчётов из договора и форма оплаты из соглашения; пустые не уходят', () => {
+    const refs = { agreement: { Ref_Key: G(3), ФормаОплаты: 'Безналичная' }, counterparty: G(6), warehouse: G(50), zone: null, address: 'a', vat: new Map(), settlement: 'ПоНакладным' }
+    expect(orderBody(req(), refs, opts.now)).toMatchObject({ ПорядокРасчетов: 'ПоНакладным', ФормаОплаты: 'Безналичная' })
+    const bare = orderBody(req(), { ...refs, agreement: { Ref_Key: G(3) }, settlement: null }, opts.now)
+    expect(bare).not.toHaveProperty('ПорядокРасчетов')
+    expect(bare).not.toHaveProperty('ФормаОплаты')
+  })
+
   it('менеджер заказа — основной менеджер партнёра; пустой не уходит', () => {
     const refs = { agreement: { Ref_Key: G(3) }, counterparty: G(6), warehouse: G(50), zone: null, address: 'a', vat: new Map() }
     expect(orderBody(req(), { ...refs, manager: G(70) }, opts.now)).toMatchObject({ Менеджер_Key: G(70) })
