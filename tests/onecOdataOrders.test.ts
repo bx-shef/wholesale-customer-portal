@@ -86,6 +86,15 @@ describe('заказ по OData: тело документа', () => {
 })
 
 describe('заказ по OData: запись', () => {
+  it('контрагент — из договора соглашения (торговая точка без своего контрагента); без договора — по партнёру', async () => {
+    const t = onec({ extra: { Catalog_ДоговорыКонтрагентов: [{ Ref_Key: G(4), Контрагент_Key: G(8) }], Catalog_Контрагенты: [] } })
+    await createOdataOrder(t.client, req(), opts)
+    expect(t.calls.find(c => c.method === 'POST')!.body).toMatchObject({ Контрагент_Key: G(8) })
+    expect(t.calls.some(c => c.url.includes('Catalog_Контрагенты'))).toBe(false)
+    const none = onec({ extra: { Catalog_Контрагенты: [] } })
+    await expect(createOdataOrder(none.client, req(), opts)).rejects.toThrow('client has no counterparty')
+  })
+
   it('пишет документ непроведённым: не проводит, резерв — количество (резервирует 1С при проведении)', async () => {
     const t = onec()
     const r = await createOdataOrder(t.client, req(), opts)

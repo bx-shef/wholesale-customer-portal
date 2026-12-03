@@ -232,9 +232,14 @@ export async function resolveOrderRefs(client: ODataClient, o: z.infer<typeof Or
   if (!agreementActive(agreement, opts.today)) throw new OnecError('contract', '1C OData order: agreement is not active')
   // Детализация расчётов — из договора соглашения (ТЗ клиента 26.11); договора нет — 1С решит сама.
   const contractKey = ref(agreement.Договор_Key)
-  const dog = contractKey ? await one<{ ПорядокРасчетов?: string }>(client, 'Catalog_ДоговорыКонтрагентов', `Ref_Key eq guid'${contractKey}'`, 'Ref_Key,ПорядокРасчетов') : null
-  const cps = await client.list<{ Ref_Key: string, DeletionMark?: boolean }>('Catalog_Контрагенты', { $select: 'Ref_Key,DeletionMark', $filter: `Партнер_Key eq guid'${partner}'` })
-  const counterparty = cps.find(c => !c.DeletionMark)?.Ref_Key
+  const dog = contractKey ? await one<{ ПорядокРасчетов?: string, Контрагент_Key?: string }>(client, 'Catalog_ДоговорыКонтрагентов', `Ref_Key eq guid'${contractKey}'`, 'Ref_Key,ПорядокРасчетов,Контрагент_Key') : null
+  // Контрагент — из договора соглашения: у торговой точки (партнёр-«филиал») своего контрагента в 1С
+  // нет, он висит на головном партнёре (заявка №22, 02.12). Договора нет — ищем по партнёру.
+  let counterparty = ref(dog?.Контрагент_Key)
+  if (!counterparty) {
+    const cps = await client.list<{ Ref_Key: string, DeletionMark?: boolean }>('Catalog_Контрагенты', { $select: 'Ref_Key,DeletionMark', $filter: `Партнер_Key eq guid'${partner}'` })
+    counterparty = cps.find(c => !c.DeletionMark)?.Ref_Key ?? null
+  }
   if (!counterparty) throw new OnecError('contract', '1C OData order: client has no counterparty')
   let warehouse = ref(agreement.Склад_Key)
   if (!warehouse) {
