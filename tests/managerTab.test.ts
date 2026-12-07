@@ -110,6 +110,21 @@ describe('вкладка компании: действия', () => {
     expect(d.forgetAccess).toHaveBeenCalledWith(77)
   })
 
+  it('выдача заводит сделку клиенту (2795): после ключа; при отказе — нет; сбой сделки не ломает 200', async () => {
+    const onIssued = vi.fn(async () => 1)
+    expect((await runTabAction(req({ action: 'issue', contactId: 5 }), deps({ onIssued }), NOW)).status).toBe(200)
+    expect(onIssued).toHaveBeenCalledWith(10)
+    const refused = vi.fn(async () => 1)
+    expect((await runTabAction(req({ action: 'issue', contactId: 5 }), deps({ onIssued: refused, dir: fakeDir([], { inCompany: false }) }), NOW)).status).toBe(409)
+    expect(refused).not.toHaveBeenCalled()
+    const broken = vi.fn(async () => { throw new Error('crm down') })
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const r = await runTabAction(req({ action: 'issue', contactId: 5 }), deps({ onIssued: broken }), NOW)
+    expect(r.status).toBe(200)
+    expect((r.body as { key: string }).key).toMatch(/^[A-Za-z0-9]{16}$/)
+    err.mockRestore()
+  })
+
   it('контакт не из компании и компания без GUID — 409 с понятным текстом', async () => {
     expect(await runTabAction(req({ action: 'issue', contactId: 5 }), deps({ dir: fakeDir([], { inCompany: false }) }), NOW))
       .toEqual({ status: 409, body: { error: 'Контакт не привязан к этой компании' } })

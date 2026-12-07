@@ -88,7 +88,17 @@ export function shouldMove(current: FunnelStage | undefined, target: FunnelStage
   return target.semantics === 'failure' || target.sort > current.sort
 }
 
-export interface ClientDeal { id: number, categoryId: number, stageId: string, originatorId: string }
+/** `opportunity` — сумма сделки: не ноль — у сделки уже есть товары менеджера, её не занимаем. */
+export interface ClientDeal { id: number, categoryId: number, stageId: string, originatorId: string, opportunity: number }
+
+/**
+ * Воронка по коду стадии: `C12:NEW` — 12, `NEW` (общая воронка) — 0. Сделку унесли в воронку, стадий
+ * которой мы не грузили, — по коду узнаём, чьи стадии догрузить.
+ */
+export function stageCategory(stageId: string): number {
+  const m = /^C(\d+):/.exec(stageId)
+  return m ? Number(m[1]) : 0
+}
 
 export interface Funnels { a: number, b: number | null, feeders: number[] }
 
@@ -103,9 +113,11 @@ export type DealChoice =
  * 3. Сделка в РОЗНИЦА / ХАНТЕРЫ / НА ПРОРАБОТКУ — переносим её в А_ФЕРМЕРЫ.
  * 4. Ничего нет — новая сделка в А_ФЕРМЕРЫ.
  * Занятая другим источником сделка (`ORIGINATOR_ID` не пуст) не берётся: её не пометить как нашу.
+ * Сделка с суммой (товары менеджера) не берётся: товары заявки затёрли бы их — вместо неё новая
+ * сделка (в той же воронке или в А). Занимать ли такую — открытый вопрос клиенту.
  */
 export function chooseDeal(deals: ClientDeal[], f: Funnels, stages: FunnelStage[]): DealChoice {
-  const free = deals.filter(d => !d.originatorId).sort((x, y) => x.id - y.id)
+  const free = deals.filter(d => !d.originatorId && !(d.opportunity > 0)).sort((x, y) => x.id - y.id)
   const farmers = [f.a, ...(f.b === null ? [] : [f.b])]
   for (const cat of farmers) {
     const base = stageByRole(stages, cat, 'base')

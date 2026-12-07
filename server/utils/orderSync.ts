@@ -20,7 +20,7 @@ import type { OrderLineFactT, OrderRequestT, OrderStatusRowT, OrderStatusT } fro
 import { neutralizeBb } from '../../shared/cart'
 import { MINSK_OFFSET_MIN, nextDelivery, type TripSchedule } from '../../shared/delivery'
 import type { DealStage, B24Orders } from '../services/b24Orders'
-import { isConfirmedStage, shouldMove, targetStage } from '../../shared/dealFunnels'
+import { isConfirmedStage, shouldMove, stageCategory, targetStage } from '../../shared/dealFunnels'
 import { OnecError } from '../services/onec'
 import type { ClientStore } from './clients'
 import { cityInText, dealClientName, sendToCrm, type OrderItem, type OrderRowDb, type OrderStore } from './orders'
@@ -30,7 +30,7 @@ import { sumMoney } from '../../shared/vat'
 export interface OrderSyncDeps {
   orders: OrderStore
   clients: ClientStore
-  b24: Pick<B24Orders, 'createDeal' | 'stages' | 'dealStage' | 'moveDeal' | 'comment'>
+  b24: Pick<B24Orders, 'createDeal' | 'stages' | 'dealStage' | 'moveDeal' | 'comment'> & Partial<Pick<B24Orders, 'stagesOf'>>
   createOnecOrder: (order: OrderRequestT) => Promise<{ orderGuid: string, number: string, status: OrderStatusT, items: OrderLineFactT[] }>
   schedules: () => Promise<TripSchedule[]>
   /**
@@ -133,10 +133,22 @@ export async function syncOrders(deps: OrderSyncDeps): Promise<SyncSummary> {
           summary.cancelled++
           continue
         }
-        const stage = byId.get(stageId)
+        const own = byId.get(stageId)
+        // Сделку унесли из воронок ЛК — стадию узнаём по её воронке: проигрыш там тоже отмена.
+        const stage = own ?? (await deps.b24.stagesOf?.(stageCategory(stageId)))?.find(s => s.id === stageId)
         if (stage?.semantics === 'failure') {
           deps.orders.setStatus(row.id, 'cancelled', iso)
           summary.cancelled++
+          continue
+        }
+        if (!own) {
+          // Чужая воронка: заказ в 1С не создаём, но и не молчим — причина в строке заявки и в
+          // журнале; менеджер вернёт сделку или проиграет её (тогда — отмена выше).
+          const why = `deal in another funnel: ${stageId}`.slice(0, 200)
+          if (row.error !== why) {
+            deps.orders.note(row.id, why, iso)
+            console.error(`[orders:sync] order ${row.id}: ${why}`)
+          }
           continue
         }
         // Подтверждение — сделка дальше начальной стадии своей воронки («Покупка инициирована» и

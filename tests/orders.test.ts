@@ -6,7 +6,7 @@ import { createCatalogStore } from '../server/utils/catalog'
 import { createClientStore } from '../server/utils/clients'
 import { ordersPage } from '../shared/orderList'
 import { cityInText, cleanNewAddress, createOrderStore, parseCartLines, quoteCart, SENDING_STALE_MS, submitOrder, type SubmitDeps } from '../server/utils/orders'
-import { createB24Orders, DEAL_ORIGINATOR } from '../server/services/b24Orders'
+import { createB24Orders, DEAL_ORIGINATOR, FUNNEL_TTL_MS } from '../server/services/b24Orders'
 import { createRateLimiter } from '../server/utils/rateLimit'
 import { formatSlot, nextDelivery, parseDates, parseTime, parseWeekdays, type TripSchedule } from '../shared/delivery'
 import { isUnavailableProblem, addressLine, isValidQty, neutralizeBb, normalizeQty, roundQty } from '../shared/cart'
@@ -359,16 +359,31 @@ describe('сделка в CRM', () => {
       { STATUS_ID: 'C12:ACT', NAME: 'Проявил активность', SORT: 20 },
     ],
   }
-  function fake(existing: { ID: string, ORIGIN_ID: string }[] = [], open: Record<string, unknown>[] = []) {
+  /**
+   * Подделка CRM. `items` — сделки для `crm.item.get` (`crm.item.update` дописывает поля); занятая
+   * нами сделка в `crm.deal.list` открытых уже с `ORIGINATOR_ID`. `steal` — метку перехватывает
+   * другой источник сразу после нашей записи.
+   */
+  function fake(existing: { ID: string, ORIGIN_ID: string }[] = [], open: Record<string, unknown>[] = [], opts: { items?: Record<number, Record<string, unknown>>, steal?: boolean } = {}) {
     const calls: { method: string, params: Record<string, unknown> }[] = []
+    const items = opts.items ?? {}
+    let nextId = 77
     const call = async (method: string, params: Record<string, unknown>) => {
       calls.push({ method, params })
-      if (method === 'crm.deal.list') return (params.filter as Record<string, unknown>).ORIGIN_ID ? existing : open
+      if (method === 'crm.deal.list') {
+        if ((params.filter as Record<string, unknown>).ORIGIN_ID) return existing
+        return open.map(d => (items[Number(d.ID)]?.originId ? { ...d, ORIGINATOR_ID: DEAL_ORIGINATOR } : d))
+      }
       if (method === 'crm.category.list') return { categories: [{ id: 3, name: 'Другая' }, { id: 2, name: 'А_ФЕРМЕРЫ' }, { id: 12, name: 'В_ФЕРМЕРЫ' }, { id: 4, name: 'ХАНТЕРЫ' }] }
       if (method === 'crm.status.list') return STAGES[(params.filter as { ENTITY_ID: string }).ENTITY_ID] ?? []
-      if (method === 'crm.item.get') return { item: { assignedById: params.entityTypeId === 4 ? 8 : 9 } }
-      if (method === 'crm.deal.add') return 77
-      if (method === 'crm.item.update' || method === 'crm.timeline.comment.add') return {}
+      if (method === 'crm.item.get') return { item: params.entityTypeId === 4 ? { assignedById: 8 } : { assignedById: 9, ...items[Number(params.id)] } }
+      if (method === 'crm.deal.add') return nextId++
+      if (method === 'crm.item.update') {
+        const id = Number(params.id)
+        items[id] = { ...items[id], ...(params.fields as Record<string, unknown>), ...(opts.steal ? { originId: 'чужой' } : {}) }
+        return {}
+      }
+      if (method === 'crm.timeline.comment.add') return {}
       if (method === 'crm.deal.productrows.set') return true
       if (method === 'crm.activity.todo.add') return { id: 15 }
       throw new Error(method)
@@ -376,7 +391,7 @@ describe('сделка в CRM', () => {
     return { call, calls }
   }
   const deal = { requestId: REQ, companyId: 7, contactId: 5, title: 'T', comments: 'C', total: 10, currency: 'BYN', rows: [{ name: 'A', price: 10, qty: 1, unit: 'шт', vatRate: 20 }] }
-  const openDeal = (id: number, cat: number, stage: string, originator = '') => ({ ID: String(id), COMPANY_ID: '7', CATEGORY_ID: String(cat), STAGE_ID: stage, ORIGINATOR_ID: originator, CLOSED: 'N' })
+  const openDeal = (id: number, cat: number, stage: string, originator = '', opportunity = '0.00') => ({ ID: String(id), COMPANY_ID: '7', CATEGORY_ID: String(cat), STAGE_ID: stage, ORIGINATOR_ID: originator, OPPORTUNITY: opportunity, CLOSED: 'N' })
 
   it('сделок нет — новая в А_ФЕРМЕРЫ на «Проявил активность», ответственный компании, дело менеджеру', async () => {
     const f = fake()
@@ -409,18 +424,74 @@ describe('сделка в CRM', () => {
   })
 
   it('повтор находит прежнюю сделку по ORIGIN_ID и не создаёт новую; чужой ORIGIN_ID не считается', async () => {
-    const f = fake([{ ID: '55', ORIGIN_ID: REQ }])
+    const f = fake([{ ID: '55', ORIGIN_ID: REQ }], [], { items: { 55: { stageId: 'C2:NEW', title: 'T' } } })
     expect(await createB24Orders(f.call).createDeal(deal)).toBe(55)
     expect(f.calls.find(c => c.method === 'crm.deal.list')!.params.filter).toEqual({ ORIGINATOR_ID: DEAL_ORIGINATOR, ORIGIN_ID: REQ })
-    expect(f.calls.some(c => c.method === 'crm.deal.add' || c.method === 'crm.activity.todo.add')).toBe(false)
+    expect(f.calls.some(c => c.method === 'crm.deal.add')).toBe(false)
     const other = fake([{ ID: '56', ORIGIN_ID: 'другой' }])
     expect(await createB24Orders(other.call).createDeal(deal)).toBe(77)
+  })
+
+  it('повтор на «Проявил активность» доделывает хвост: товары, дело; занятой сделке — и комментарий', async () => {
+    const own = fake([{ ID: '55', ORIGIN_ID: REQ }], [], { items: { 55: { stageId: 'C2:NEW', title: 'T' } } })
+    await createB24Orders(own.call).createDeal(deal)
+    expect(own.calls.map(c => c.method).filter(m => m.startsWith('crm.deal.productrows') || m.startsWith('crm.activity') || m.startsWith('crm.timeline')))
+      .toEqual(['crm.deal.productrows.set', 'crm.activity.todo.add'])
+    const reused = fake([{ ID: '40', ORIGIN_ID: REQ }], [], { items: { 40: { stageId: 'C12:ACT', title: 'Клиент' } } })
+    await createB24Orders(reused.call).createDeal(deal)
+    expect(reused.calls.some(c => c.method === 'crm.timeline.comment.add')).toBe(true)
+  })
+
+  it('повтор, когда менеджер уже взял сделку дальше, — товары не трогаем', async () => {
+    const f = fake([{ ID: '55', ORIGIN_ID: REQ }], [], { items: { 55: { stageId: 'C2:INIT', title: 'T' } } })
+    expect(await createB24Orders(f.call).createDeal(deal)).toBe(55)
+    expect(f.calls.some(c => ['crm.deal.productrows.set', 'crm.activity.todo.add', 'crm.timeline.comment.add', 'crm.item.update'].includes(c.method))).toBe(false)
+  })
+
+  it('сделку с суммой (товары менеджера) не занимаем — новая в той же воронке', async () => {
+    const f = fake([], [openDeal(40, 12, 'C12:NEW', '', '1500.00')])
+    expect(await createB24Orders(f.call).createDeal(deal)).toBe(77)
+    expect(f.calls.some(c => c.method === 'crm.item.update')).toBe(false)
+    expect(f.calls.find(c => c.method === 'crm.deal.add')!.params.fields).toMatchObject({ CATEGORY_ID: 12, STAGE_ID: 'C12:ACT' })
+  })
+
+  it('метку перехватили между выбором и записью — новая сделка, чужой не пишем товары', async () => {
+    const f = fake([], [openDeal(40, 12, 'C12:NEW')], { steal: true })
+    expect(await createB24Orders(f.call).createDeal(deal)).toBe(77)
+    expect(f.calls.filter(c => c.method === 'crm.deal.productrows.set').map(c => c.params.id)).toEqual([77])
+    expect(f.calls.some(c => c.method === 'crm.timeline.comment.add')).toBe(false)
+  })
+
+  it('две заявки одной компании разом — по очереди: сделку клиента занимает одна, вторая — новая', async () => {
+    const f = fake([], [openDeal(40, 12, 'C12:NEW')])
+    const api = createB24Orders(f.call)
+    const ids = await Promise.all([api.createDeal(deal), api.createDeal({ ...deal, requestId: `${REQ.slice(0, -1)}9` })])
+    expect(ids).toEqual([40, 77])
+    expect(f.calls.filter(c => c.method === 'crm.item.update')).toHaveLength(1)
+  })
+
+  it('воронки и стадии живут в кэше FUNNEL_TTL_MS, потом перечитываются', async () => {
+    const f = fake()
+    let now = 0
+    const api = createB24Orders(f.call, { now: () => now })
+    await api.stages()
+    await api.stages()
+    expect(f.calls.filter(c => c.method === 'crm.category.list')).toHaveLength(1)
+    now = FUNNEL_TTL_MS
+    await api.stages()
+    expect(f.calls.filter(c => c.method === 'crm.category.list')).toHaveLength(2)
+  })
+
+  it('дело менеджеру — с напоминанием сразу (pingOffsets [0])', async () => {
+    const f = fake()
+    await createB24Orders(f.call).createDeal(deal)
+    expect(f.calls.find(c => c.method === 'crm.activity.todo.add')!.params.pingOffsets).toEqual([0])
   })
 
   it('доступ выдан: открытой сделки нет — новая в А_ФЕРМЕРЫ; есть — ничего', async () => {
     const f = fake()
     expect(await createB24Orders(f.call).ensureClientDeal(7, 'Доступ')).toBe(77)
-    expect(f.calls.find(c => c.method === 'crm.deal.add')!.params.fields).toMatchObject({ CATEGORY_ID: 2, STAGE_ID: 'C2:NEW', ASSIGNED_BY_ID: 8 })
+    expect(f.calls.find(c => c.method === 'crm.deal.add')!.params.fields).toMatchObject({ CATEGORY_ID: 2, STAGE_ID: 'C2:NEW', ASSIGNED_BY_ID: 8, ORIGINATOR_ID: DEAL_ORIGINATOR, ORIGIN_ID: 'access-7' })
     const g = fake([], [openDeal(41, 4, 'C4:NEW')])
     expect(await createB24Orders(g.call).ensureClientDeal(7, 'Доступ')).toBeNull()
     expect(g.calls.some(c => c.method === 'crm.deal.add')).toBe(false)

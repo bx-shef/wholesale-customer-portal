@@ -209,6 +209,22 @@ describe('синхронизация заявок', () => {
       expect(await syncOrders(deps)).toMatchObject({ ordered: 0, cancelled: 0 })
       expect(deps.createOnecOrder).not.toHaveBeenCalled()
     })
+
+    it('сделку унесли в чужую воронку: проиграна там — отмена; в работе — ждём с причиной в строке, 1С не трогаем', async () => {
+      const lost = sent(1, 501)
+      const away = sent(2, 502)
+      stageOf[501] = 'C4:LOSE'
+      stageOf[502] = 'C4:WORK'
+      deps.b24.stagesOf = vi.fn(async (cat: number) => [
+        { id: 'C4:WORK', name: 'В работе', sort: 10, semantics: 'process' as const, categoryId: cat },
+        { id: 'C4:LOSE', name: 'Отказ', sort: 90, semantics: 'failure' as const, categoryId: cat },
+      ])
+      expect(await syncOrders(deps)).toMatchObject({ cancelled: 1, ordered: 0 })
+      expect(deps.b24.stagesOf).toHaveBeenCalledWith(4)
+      expect(deps.orders.byId(lost)!.status).toBe('cancelled')
+      expect(deps.orders.byId(away)).toMatchObject({ status: 'sent', error: 'deal in another funnel: C4:WORK' })
+      expect(deps.createOnecOrder).not.toHaveBeenCalled()
+    })
   })
 
   describe('статусы 1С и сделка', () => {
@@ -263,6 +279,35 @@ describe('синхронизация заявок', () => {
       const calls = deps.b24.comment.mock.calls.length
       expect(await reportToCrm(deps, async () => stages)).toBe(0)
       expect(deps.b24.comment.mock.calls.length).toBe(calls)
+    })
+
+    it('«Схема 1» (воронка C2): статус 1С двигает стадию только вперёд, закрытую сделку не трогает', async () => {
+      const farmer: DealStage[] = [
+        { id: 'C2:NEW', name: 'Проявил активность', sort: 20, semantics: 'process', categoryId: 2 },
+        { id: 'C2:INIT', name: 'Покупка инициирована', sort: 30, semantics: 'process', categoryId: 2 },
+        { id: 'C2:NEED', name: 'Потребность выявлена', sort: 40, semantics: 'process', categoryId: 2 },
+        { id: 'C2:READY', name: 'Подготовлен к отгрузке', sort: 50, semantics: 'process', categoryId: 2 },
+        { id: 'C2:SHIP', name: 'Отгружен', sort: 60, semantics: 'process', categoryId: 2 },
+        { id: 'C2:WON', name: 'Сделка успешна', sort: 90, semantics: 'success', categoryId: 2 },
+        { id: 'C2:REF', name: 'Разовый отказ', sort: 15, semantics: 'failure', categoryId: 2 },
+      ]
+      await confirmed()
+      // Вперёд: «Покупка инициирована» → «Потребность выявлена».
+      stageOf[501] = 'C2:INIT'
+      applyOnecStatuses([status('confirmed')], deps)
+      await reportToCrm(deps, async () => farmer)
+      expect(deps.b24.moveDeal).toHaveBeenLastCalledWith(501, 'C2:NEED')
+      // Не назад: менеджер уже на «Отгружен», 1С говорит «собран».
+      deps.b24.moveDeal.mockClear()
+      stageOf[501] = 'C2:SHIP'
+      applyOnecStatuses([status('assembled')], deps)
+      await reportToCrm(deps, async () => farmer)
+      expect(deps.b24.moveDeal).not.toHaveBeenCalled()
+      // Закрытую не трогаем: сделка уже успешна, 1С отменила.
+      stageOf[501] = 'C2:WON'
+      applyOnecStatuses([status('cancelled')], deps)
+      await reportToCrm(deps, async () => farmer)
+      expect(deps.b24.moveDeal).not.toHaveBeenCalled()
     })
 
     it('сбой CRM при сообщении не теряется: следующий запуск сообщает снова', async () => {
