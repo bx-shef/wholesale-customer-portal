@@ -346,13 +346,29 @@ describe('заявка', () => {
 })
 
 describe('сделка в CRM', () => {
-  function fake(existing: { ID: string, ORIGIN_ID: string }[] = []) {
+  // Воронки как на портале клиента: А_ФЕРМЕРЫ (2), В_ФЕРМЕРЫ (12), ХАНТЕРЫ (4).
+  const STAGES: Record<string, { STATUS_ID: string, NAME: string, SORT: number, SEMANTICS?: string }[]> = {
+    DEAL_STAGE_2: [
+      { STATUS_ID: 'C2:BASE', NAME: 'База клиентов', SORT: 10 },
+      { STATUS_ID: 'C2:NEW', NAME: 'Проявил активность', SORT: 20 },
+      { STATUS_ID: 'C2:INIT', NAME: 'Покупка инициирована', SORT: 30 },
+      { STATUS_ID: 'C2:WON', NAME: 'Сделка успешна', SORT: 90, SEMANTICS: 'S' },
+    ],
+    DEAL_STAGE_12: [
+      { STATUS_ID: 'C12:NEW', NAME: 'База клиентов', SORT: 10 },
+      { STATUS_ID: 'C12:ACT', NAME: 'Проявил активность', SORT: 20 },
+    ],
+  }
+  function fake(existing: { ID: string, ORIGIN_ID: string }[] = [], open: Record<string, unknown>[] = []) {
     const calls: { method: string, params: Record<string, unknown> }[] = []
     const call = async (method: string, params: Record<string, unknown>) => {
       calls.push({ method, params })
-      if (method === 'crm.deal.list') return existing
-      if (method === 'crm.category.list') return { categories: [{ id: 3, name: 'Другая' }, { id: 9, name: 'Заявки ЛК' }] }
+      if (method === 'crm.deal.list') return (params.filter as Record<string, unknown>).ORIGIN_ID ? existing : open
+      if (method === 'crm.category.list') return { categories: [{ id: 3, name: 'Другая' }, { id: 2, name: 'А_ФЕРМЕРЫ' }, { id: 12, name: 'В_ФЕРМЕРЫ' }, { id: 4, name: 'ХАНТЕРЫ' }] }
+      if (method === 'crm.status.list') return STAGES[(params.filter as { ENTITY_ID: string }).ENTITY_ID] ?? []
+      if (method === 'crm.item.get') return { item: { assignedById: params.entityTypeId === 4 ? 8 : 9 } }
       if (method === 'crm.deal.add') return 77
+      if (method === 'crm.item.update' || method === 'crm.timeline.comment.add') return {}
       if (method === 'crm.deal.productrows.set') return true
       if (method === 'crm.activity.todo.add') return { id: 15 }
       throw new Error(method)
@@ -360,12 +376,28 @@ describe('сделка в CRM', () => {
     return { call, calls }
   }
   const deal = { requestId: REQ, companyId: 7, contactId: 5, title: 'T', comments: 'C', total: 10, currency: 'BYN', rows: [{ name: 'A', price: 10, qty: 1, unit: 'шт', vatRate: 20 }] }
+  const openDeal = (id: number, cat: number, stage: string, originator = '') => ({ ID: String(id), COMPANY_ID: '7', CATEGORY_ID: String(cat), STAGE_ID: stage, ORIGINATOR_ID: originator, CLOSED: 'N' })
 
-  it('новая: воронка «Заявки ЛК», метка источника, товары с НДС в цене', async () => {
+  it('сделок нет — новая в А_ФЕРМЕРЫ на «Проявил активность», ответственный компании, дело менеджеру', async () => {
     const f = fake()
     expect(await createB24Orders(f.call).createDeal(deal)).toBe(77)
-    expect(f.calls.find(c => c.method === 'crm.deal.add')!.params.fields).toMatchObject({ CATEGORY_ID: 9, COMPANY_ID: 7, CONTACT_IDS: [5], ORIGINATOR_ID: DEAL_ORIGINATOR, ORIGIN_ID: REQ })
+    expect(f.calls.find(c => c.method === 'crm.deal.add')!.params.fields).toMatchObject({ CATEGORY_ID: 2, STAGE_ID: 'C2:NEW', COMPANY_ID: 7, ASSIGNED_BY_ID: 8, CONTACT_IDS: [5], ORIGINATOR_ID: DEAL_ORIGINATOR, ORIGIN_ID: REQ })
     expect(f.calls.find(c => c.method === 'crm.deal.productrows.set')!.params).toMatchObject({ id: 77, rows: [{ PRODUCT_NAME: 'A', PRICE: 12, PRICE_EXCLUSIVE: 10, PRICE_NETTO: 10, TAX_RATE: 20, TAX_INCLUDED: 'N' }] })
+    expect(f.calls.find(c => c.method === 'crm.activity.todo.add')!.params).toMatchObject({ ownerTypeId: 2, ownerId: 77, responsibleId: 9, title: 'Обработать заявку из ЛК' })
+  })
+
+  it('сделка на «Базе клиентов» в В_ФЕРМЕРЫ — занимаем её: стадия, метка источника, сумма', async () => {
+    const f = fake([], [openDeal(40, 12, 'C12:NEW')])
+    expect(await createB24Orders(f.call).createDeal(deal)).toBe(40)
+    expect(f.calls.some(c => c.method === 'crm.deal.add')).toBe(false)
+    expect(f.calls.find(c => c.method === 'crm.item.update')!.params).toMatchObject({ id: 40, fields: { categoryId: 12, stageId: 'C12:ACT', originatorId: DEAL_ORIGINATOR, originId: REQ, opportunity: 12 } })
+    expect(f.calls.find(c => c.method === 'crm.deal.productrows.set')!.params).toMatchObject({ id: 40 })
+  })
+
+  it('сделка в ХАНТЕРЫ — переносим в А_ФЕРМЕРЫ', async () => {
+    const f = fake([], [openDeal(41, 4, 'C4:NEW')])
+    expect(await createB24Orders(f.call).createDeal(deal)).toBe(41)
+    expect(f.calls.find(c => c.method === 'crm.item.update')!.params).toMatchObject({ id: 41, fields: { categoryId: 2, stageId: 'C2:NEW' } })
   })
 
   it('итог сделки = итог корзины и 1С: PRICE — итог строки / количество, без округления цены ед.', async () => {
@@ -380,9 +412,18 @@ describe('сделка в CRM', () => {
     const f = fake([{ ID: '55', ORIGIN_ID: REQ }])
     expect(await createB24Orders(f.call).createDeal(deal)).toBe(55)
     expect(f.calls.find(c => c.method === 'crm.deal.list')!.params.filter).toEqual({ ORIGINATOR_ID: DEAL_ORIGINATOR, ORIGIN_ID: REQ })
-    expect(f.calls.some(c => c.method === 'crm.deal.add')).toBe(false)
+    expect(f.calls.some(c => c.method === 'crm.deal.add' || c.method === 'crm.activity.todo.add')).toBe(false)
     const other = fake([{ ID: '56', ORIGIN_ID: 'другой' }])
     expect(await createB24Orders(other.call).createDeal(deal)).toBe(77)
+  })
+
+  it('доступ выдан: открытой сделки нет — новая в А_ФЕРМЕРЫ; есть — ничего', async () => {
+    const f = fake()
+    expect(await createB24Orders(f.call).ensureClientDeal(7, 'Доступ')).toBe(77)
+    expect(f.calls.find(c => c.method === 'crm.deal.add')!.params.fields).toMatchObject({ CATEGORY_ID: 2, STAGE_ID: 'C2:NEW', ASSIGNED_BY_ID: 8 })
+    const g = fake([], [openDeal(41, 4, 'C4:NEW')])
+    expect(await createB24Orders(g.call).ensureClientDeal(7, 'Доступ')).toBeNull()
+    expect(g.calls.some(c => c.method === 'crm.deal.add')).toBe(false)
   })
 
   it('звонок — дело на компании ответственному', async () => {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { DEAL_CATEGORY_NAME, SMART_PROCESSES, planSetup, spFieldName, type PortalState } from '../shared/b24Setup'
+import { SMART_PROCESSES, planSetup, spFieldName, type PortalState } from '../shared/b24Setup'
 
 const empty: PortalState = { smartProcesses: [], dealCategoryNames: [] }
 
@@ -11,14 +11,14 @@ function configured(): PortalState {
       title: sp.title,
       fieldNames: sp.fields.map(f => spFieldName(10 + i, f.postfix)),
     })),
-    dealCategoryNames: [DEAL_CATEGORY_NAME],
+    dealCategoryNames: ['Заявки ЛК (deprecated)'],
   }
 }
 
 describe('planSetup', () => {
-  it('на пустом портале не трогает поля компании, создаёт смарт-процесс «Доступ в ЛК» и воронку', () => {
+  it('на пустом портале не трогает поля компании, создаёт смарт-процесс «Доступ в ЛК», своей воронки не создаёт (2795)', () => {
     const { calls, pending } = planSetup(empty)
-    expect(calls.map(c => c.method)).toEqual(['crm.type.add', 'crm.category.add'])
+    expect(calls.map(c => c.method)).toEqual(['crm.type.add'])
     expect(pending).toHaveLength(1)
   })
 

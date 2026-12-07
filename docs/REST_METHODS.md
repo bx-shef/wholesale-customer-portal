@@ -1,6 +1,6 @@
 # Исходящие вызовы REST Битрикс24
 
-> Last reviewed: 2026-11-19
+> Last reviewed: 2026-12-07
 
 Реестр каждого метода, который зовёт ЛК. Добавили вызов в код — добавьте строку сюда:
 `tests/repoGuards.test.ts` сверяет имена методов в `app/`, `server/`, `shared/`, `scripts/` с этим
@@ -23,21 +23,20 @@
 | `crm.type.add` | `shared/b24Setup.ts` | приложение | 📄 | «Доступ в ЛК» («Рейсы» сняты 2026-10-19: график ведётся в 1С) |
 | `userfieldconfig.list` | `shared/b24SetupRun.ts` | приложение | 📄 | `entityId` смарт-процесса — `CRM_<id типа>` |
 | `userfieldconfig.add` | `shared/b24Setup.ts` | приложение | 📄 | код поля `UF_CRM_<id типа>_<POSTFIX>` |
-| `crm.category.list` | `shared/b24SetupRun.ts`, `server/services/b24Orders.ts` | приложение | 📄 | ответ `result.categories[]` |
-| `crm.category.add` | `shared/b24Setup.ts` | приложение | 📄 | воронка сделок «Заявки ЛК», `entityTypeId: 2` |
+| `crm.category.list` | `shared/b24SetupRun.ts`, `server/services/b24Orders.ts` | приложение | 📄 | ответ `result.categories[]`; воронки сделок — по названию (А_ФЕРМЕРЫ, В_ФЕРМЕРЫ, РОЗНИЦА, ХАНТЕРЫ, НА ПРОРАБОТКУ, «Заявки ЛК (deprecated)», `shared/dealFunnels.ts`) |
 | `crm.item.fields` | `server/services/b24Access.ts`, `b24Orders.ts` | приложение | 📄 | ключи UF в `crm.item.*` — camelCase, правило не описано: ищем по исходному коду поля |
 | `crm.duplicate.findbycomm` | `server/services/b24Access.ts` | приложение | 📄 | контакт по телефону/email; до 20 значений; пустой ответ — массив, не объект; телефон шлём в двух записях (с «+» и без) — как CRM хранит «+», не описано |
 | `crm.item.list` | `server/services/b24Access.ts`, `b24Orders.ts`, `server/utils/guidCheck.ts` | приложение | 📄 | «Доступ в ЛК» по одному `contactId` (оператор «в списке» не описан); результат перепроверяем; сверка с 1С — 5 последних компаний обмена (`originatorId = ONE_C`, `order: updatedTime DESC`), источник перепроверяем по ответу |
-| `crm.item.get` | `server/services/b24Access.ts`, `b24Orders.ts`, `server/api/callback.post.ts` | приложение | 📄 | запись доступа; компания (`entityTypeId: 4`) — название и GUID 1С из связи обмена (`originatorId = ONE_C`, `originId`, `shared/onecLink.ts`). «Нет записи» — только NOT_FOUND; прочие сбои пробрасываются (иначе простой CRM = отзыв ключа); контакт (`entityTypeId: 3`) — имя для «Заказать звонок»; сделка (`entityTypeId: 2`) — `stageId` |
+| `crm.item.get` | `server/services/b24Access.ts`, `b24Orders.ts`, `server/api/callback.post.ts` | приложение | 📄 | запись доступа; компания (`entityTypeId: 4`) — название и GUID 1С из связи обмена (`originatorId = ONE_C`, `originId`, `shared/onecLink.ts`). «Нет записи» — только NOT_FOUND; прочие сбои пробрасываются (иначе простой CRM = отзыв ключа); контакт (`entityTypeId: 3`) — имя для «Заказать звонок»; сделка (`entityTypeId: 2`) — `stageId`, `assignedById` (кому дело «Обработать заявку из ЛК»); компания — `assignedById` (ответственный новой сделки) |
 | `crm.item.add` | `server/services/b24Access.ts` | приложение | 📄 | новая запись доступа с `contactId`, `companyId` (компании ЛК не создаёт — решение владельца 2026-10-22) |
-| `crm.item.update` | `server/services/b24Access.ts`, `b24Orders.ts` | приложение | 📄 | перевыпуск, отзыв, последний вход; стадия сделки при закрытии заказа 1С |
+| `crm.item.update` | `server/services/b24Access.ts`, `b24Orders.ts` | приложение | 📄 | перевыпуск, отзыв, последний вход; стадия сделки по статусу 1С; занять сделку клиента под заявку — `categoryId` + `stageId` + `originatorId`/`originId` (смена воронки через `categoryId` в карточке метода не описана — проверено на портале клиента 07.12.2026) |
 | `crm.contact.company.items.get` | `server/services/b24Access.ts` | приложение | 📄 | ключ выдаётся только контакту, привязанному к компании |
 | `user.get` | `server/utils/profile.ts` | приложение | 📄 | менеджер компании по `ASSIGNED_BY_ID` для профиля |
-| `crm.deal.list` | `server/services/b24Orders.ts` | приложение | 📄 | поиск сделки по `ORIGINATOR_ID` + `ORIGIN_ID` — повторная отправка заявки не плодит сделок; совпадение перепроверяем |
-| `crm.deal.add` | `server/services/b24Orders.ts` | приложение | 📄 | заявка: воронка «Заявки ЛК», `COMPANY_ID`, `CONTACT_IDS`; `COMMENTS` поддерживает BB-коды — текст клиента обезврежен (`neutralizeBb`) |
+| `crm.deal.list` | `server/services/b24Orders.ts` | приложение | 📄 | поиск сделки по `ORIGINATOR_ID` + `ORIGIN_ID` — повторная отправка заявки не плодит сделок; открытые сделки компании (`COMPANY_ID`, `CLOSED: 'N'`) — какую занять под заявку; фильтр перепроверяем по ответу |
+| `crm.deal.add` | `server/services/b24Orders.ts` | приложение | 📄 | заявка: воронка А_ФЕРМЕРЫ или В_ФЕРМЕРЫ, `STAGE_ID` «Проявил активность», `ASSIGNED_BY_ID` — ответственный компании, `COMPANY_ID`, `CONTACT_IDS`; та же сделка без товаров — при выдаче ключа клиенту без открытых сделок; `COMMENTS` поддерживает BB-коды — текст клиента обезврежен (`neutralizeBb`) |
 | `crm.deal.productrows.set` | `server/services/b24Orders.ts` | приложение | 📄 | товары без каталога Б24 (`PRODUCT_ID: 0`), прайс 1С без НДС — `TAX_INCLUDED: 'N'`, `PRICE` — с налогом (итог строки / количество, без округления: итог совпадает с корзиной и 1С), `PRICE_EXCLUSIVE`/`PRICE_NETTO` — без налога; метод помечен устаревшим; перезаписывает строки целиком, повтор безопасен |
-| `crm.activity.todo.add` | `server/services/b24Orders.ts` | приложение | 📄 | «Заказать звонок»: дело на компании (`ownerTypeId: 4`) ответственному, срок +1 ч; ответ `{ id }` |
-| `crm.status.list` | `server/services/b24Orders.ts` | приложение | 📄 | стадии воронки «Заявки ЛК»: `ENTITY_ID: DEAL_STAGE_<id воронки>`, семантика из `SEMANTICS` / `EXTRA.SEMANTICS` (рабочая, успех, провал) — по ней, а не по шаблону ID стадии, решаем «подтверждена» и «закрыта» |
+| `crm.activity.todo.add` | `server/services/b24Orders.ts` | приложение | 📄 | «Заказать звонок»: дело на компании (`ownerTypeId: 4`) ответственному; «Обработать заявку из ЛК» — дело на сделке (`ownerTypeId: 2`); срок +1 ч, напоминание сразу; ответ `{ id }` |
+| `crm.status.list` | `server/services/b24Orders.ts` | приложение | 📄 | стадии воронок А_ФЕРМЕРЫ, В_ФЕРМЕРЫ и прежней «Заявки ЛК»: `ENTITY_ID: DEAL_STAGE_<id воронки>` (у воронки 0 — `DEAL_STAGE`), роль стадии — по названию; семантика из `SEMANTICS` / `EXTRA.SEMANTICS` (рабочая, успех, провал) — по ней, а не по шаблону ID стадии, решаем «подтверждена» и «закрыта» |
 | `crm.timeline.comment.add` | `server/services/b24Orders.ts` | приложение | 📄 | комментарий в ленте сделки: заказ 1С создан, статус из 1С (`ENTITY_TYPE: 'deal'`) |
 | `crm.company.contact.items.get` | `server/services/b24Access.ts` | токен фрейма сотрудника | 📄 | контакты компании для вкладки; несуществующая компания — пустой массив, не ошибка |
 | `crm.contact.get` | `server/services/b24Access.ts` | токен фрейма сотрудника | 📄 | имя, `PHONE[]`, `EMAIL[]` (мультиполя `{ VALUE }`) контакта для вкладки |

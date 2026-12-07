@@ -16,6 +16,7 @@ export default defineMcpTool({
     const result = await issueAccessKey(useAccessDirectory(), input)
     if (!result.ok) return { isError: true, content: [{ type: 'text' as const, text: result.error }] }
     forgetAccessCheck(result.accessId)
+    await ensureClientDealAfterIssue(input.companyId)
     return { content: [{ type: 'text' as const, text: JSON.stringify(result) }] }
   },
 })

@@ -10,11 +10,11 @@ import type { OrderStatusRowT } from '../shared/onec/schemas'
 const g = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`
 const NOW = new Date('2026-10-12T10:00:00Z')
 const stages: DealStage[] = [
-  { id: 'C9:NEW', name: 'Новая', sort: 10, semantics: 'process' },
-  { id: 'C9:PREPARATION', name: 'Подтверждена', sort: 20, semantics: 'process' },
-  { id: 'C9:ODD', name: 'Странная', sort: 25, semantics: 'unknown' },
-  { id: 'C9:WON', name: 'Доставлена', sort: 30, semantics: 'success' },
-  { id: 'C9:LOSE', name: 'Отменена', sort: 40, semantics: 'failure' },
+  { id: 'C9:NEW', name: 'Новая', sort: 10, semantics: 'process', categoryId: 9 },
+  { id: 'C9:PREPARATION', name: 'Подтверждена', sort: 20, semantics: 'process', categoryId: 9 },
+  { id: 'C9:ODD', name: 'Странная', sort: 25, semantics: 'unknown', categoryId: 9 },
+  { id: 'C9:WON', name: 'Доставлена', sort: 30, semantics: 'success', categoryId: 9 },
+  { id: 'C9:LOSE', name: 'Отменена', sort: 40, semantics: 'failure', categoryId: 9 },
 ]
 const minskTueFri = [{ region: g(400), weekdays: [2, 5], cutoffDaysBefore: 1, cutoffMinutes: 16 * 60, arrivalFromMinutes: 600, arrivalToMinutes: 840, exceptions: [] }]
 const draft = (n: number, over: Partial<OrderDraft> = {}): OrderDraft => ({
@@ -202,10 +202,12 @@ describe('синхронизация заявок', () => {
       expect(deps.orders.byId(b)!.status).toBe('new')
     })
 
-    it('в воронке нет рабочих стадий — ошибка, а не тихий пропуск', async () => {
+    it('в воронке нет рабочих стадий — ждём человека, в 1С ничего', async () => {
       sent(1, 501)
-      deps.b24.stages.mockResolvedValueOnce(stages.filter(s => s.semantics !== 'process'))
-      await expect(syncOrders(deps)).rejects.toThrow('no working stages')
+      stageOf[501] = 'C9:WON'
+      deps.b24.stages.mockResolvedValue(stages.filter(s => s.semantics !== 'process'))
+      expect(await syncOrders(deps)).toMatchObject({ ordered: 0, cancelled: 0 })
+      expect(deps.createOnecOrder).not.toHaveBeenCalled()
     })
   })
 
