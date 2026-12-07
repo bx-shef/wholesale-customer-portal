@@ -207,14 +207,21 @@ export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
           const item = await getDeal(existing)
           const stageId = String(item?.stageId ?? '')
           const initial = initialStage(await getStages(), stageCategory(stageId))
-          if (item && initial?.id === stageId) await finish(existing, input, String(item.title ?? '') !== input.title)
+          // Своя новая сделка несёт название и комментарий заявки; занятая — свои. Менеджер мог
+          // переименовать нашу — тогда совпадёт комментарий: лишней записи в ленте не будет.
+          const reused = String(item?.title ?? '') !== input.title && String(item?.comments ?? '') !== input.comments
+          if (item && initial?.id === stageId) await finish(existing, input, reused)
           return existing
         }
         // Итог — сумма итогов строк (НДС с суммы строки, как в корзине и 1С), а не цена × количество.
         const opportunity = sumMoney(input.rows.map(r => lineAmounts(r.price, r.qty, r.vatRate).total))
         const choice = chooseDeal(await openDeals(input.companyId), await getFunnels(), await getStages())
         const stageId = await activityStage(choice.categoryId)
-        if (choice.kind === 'reuse') {
+        // Перед записью — свежий взгляд на сделку: метку уже поставил другой источник — не трогаем её.
+        const before = choice.kind === 'reuse' ? await getDeal(choice.dealId) : null
+        const free = !!before && !String(before.originatorId ?? '')
+        if (choice.kind === 'reuse' && !free) console.error(`[b24] deal ${choice.dealId} already taken, creating a new one`)
+        if (choice.kind === 'reuse' && free) {
           // Метка ORIGIN_ID — первым же вызовом: сбой дальше повторится на этой сделке, а не на новой.
           await call('crm.item.update', { entityTypeId: 2, id: choice.dealId, fields: { categoryId: choice.categoryId, stageId, originatorId: DEAL_ORIGINATOR, originId: input.requestId, opportunity, currencyId: input.currency } })
           // Перечитываем: метку мог перехватить другой источник между выбором и записью.

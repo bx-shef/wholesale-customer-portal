@@ -462,12 +462,53 @@ describe('сделка в CRM', () => {
     expect(f.calls.some(c => c.method === 'crm.timeline.comment.add')).toBe(false)
   })
 
+  it('перед занятием сделка перечитывается: метку уже поставили — её не трогаем, новая сделка', async () => {
+    const f = fake([], [openDeal(40, 12, 'C12:NEW')], { items: { 40: { originatorId: 'ONE_C' } } })
+    expect(await createB24Orders(f.call).createDeal(deal)).toBe(77)
+    expect(f.calls.some(c => c.method === 'crm.item.update')).toBe(false)
+  })
+
+  it('повтор: менеджер переименовал нашу новую сделку — лишнего комментария в ленте нет', async () => {
+    const f = fake([{ ID: '55', ORIGIN_ID: REQ }], [], { items: { 55: { stageId: 'C2:NEW', title: 'Переименовал', comments: 'C' } } })
+    await createB24Orders(f.call).createDeal(deal)
+    expect(f.calls.some(c => c.method === 'crm.timeline.comment.add')).toBe(false)
+    expect(f.calls.some(c => c.method === 'crm.deal.productrows.set')).toBe(true)
+  })
+
   it('две заявки одной компании разом — по очереди: сделку клиента занимает одна, вторая — новая', async () => {
     const f = fake([], [openDeal(40, 12, 'C12:NEW')])
     const api = createB24Orders(f.call)
     const ids = await Promise.all([api.createDeal(deal), api.createDeal({ ...deal, requestId: `${REQ.slice(0, -1)}9` })])
     expect(ids).toEqual([40, 77])
     expect(f.calls.filter(c => c.method === 'crm.item.update')).toHaveLength(1)
+  })
+
+  it('заявка и выдача ключа одной компании разом — одна очередь: выдача видит сделку заявки и не создаёт вторую', async () => {
+    const f = fake()
+    const created: number[] = []
+    // Созданная сделка видна следующему списку открытых — как на портале.
+    const call = async (m: string, p: Record<string, unknown>) => {
+      const r = await f.call(m, p)
+      if (m === 'crm.deal.add') created.push(r as number)
+      if (m === 'crm.deal.list' && !(p.filter as Record<string, unknown>).ORIGIN_ID) return created.map(id => openDeal(id, 2, 'C2:NEW', DEAL_ORIGINATOR))
+      return r
+    }
+    const api = createB24Orders(call)
+    expect(await Promise.all([api.createDeal(deal), api.ensureClientDeal(7, 'Доступ')])).toEqual([77, null])
+    expect(created).toEqual([77])
+  })
+
+  it('стадии чужой воронки — по требованию, со своим кэшем FUNNEL_TTL_MS', async () => {
+    const f = fake()
+    let now = 0
+    const api = createB24Orders(f.call, { now: () => now })
+    expect((await api.stagesOf(2)).map(s => s.id)).toContain('C2:NEW')
+    await api.stagesOf(2)
+    const n = () => f.calls.filter(c => c.method === 'crm.status.list').length
+    expect(n()).toBe(1)
+    now = FUNNEL_TTL_MS
+    await api.stagesOf(2)
+    expect(n()).toBe(2)
   })
 
   it('воронки и стадии живут в кэше FUNNEL_TTL_MS, потом перечитываются', async () => {

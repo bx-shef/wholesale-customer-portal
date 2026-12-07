@@ -81,9 +81,9 @@
 | Компания | 1С → Б24 | штатный обмен 1С | `ORIGINATOR_ID`/`ORIGIN_ID` | вручную в 1С |
 | Контакты | Б24 → прил. | `b24_contacts` | `crm.contact.list` по `COMPANY_ID` | онлайн |
 | Ключи | Б24 ↔ прил. | `b24_access_keys` | `crm.item.*` «Доступ в ЛК» | при входе / по действию |
-| Заявка | прил. → Б24 | `b24_create_deal` | `crm.deal.add` + `crm.deal.productrows.set` | онлайн |
-| Подтверждение | Б24 → прил. | обработчик событий | `event.bind` → `/api/b24/events` | по событию |
-| Статус заявки | прил. → Б24 | `b24_update_deal` | `crm.deal.update` | после статуса 1С |
+| Заявка | прил. → Б24 | `createDeal` (`server/services/b24Orders.ts`) | сделка клиента в А_ФЕРМЕРЫ / В_ФЕРМЕРЫ: `crm.item.update` (занять) или `crm.deal.add` + `crm.deal.productrows.set` | онлайн; досылка — раз в 2 минуты |
+| Подтверждение | Б24 → прил. | `syncOrders` (`server/utils/orderSync.ts`) | опрос стадии `crm.item.get` (событие не используем: `event.bind` требует контекста приложения) | раз в 2 минуты |
+| Статус заявки | прил. → Б24 | `reportToCrm` (`server/utils/orderSync.ts`) | `crm.item.update` (стадия по «Схеме 1», только вперёд) + `crm.timeline.comment.add` | после статуса 1С |
 | Заказ звонка | прил. → Б24 | `b24_callback` | `crm.activity.todo.add` | по запросу |
 
 Телефония: «Позвонить менеджеру» — `tel:` на номер ответственного; «Заказать звонок» — дело ответственному.

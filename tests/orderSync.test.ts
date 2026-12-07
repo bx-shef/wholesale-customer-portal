@@ -41,6 +41,7 @@ describe('синхронизация заявок', () => {
       b24: {
         createDeal: vi.fn(async () => 501),
         stages: vi.fn(async () => stages),
+        stagesOf: vi.fn(async () => []),
         dealStage: vi.fn(async (id: number) => (id in stageOf ? stageOf[id]! : 'C9:NEW')),
         moveDeal: vi.fn(async () => {}),
         comment: vi.fn(async () => {}),
@@ -208,6 +209,14 @@ describe('синхронизация заявок', () => {
       deps.b24.stages.mockResolvedValue(stages.filter(s => s.semantics !== 'process'))
       expect(await syncOrders(deps)).toMatchObject({ ordered: 0, cancelled: 0 })
       expect(deps.createOnecOrder).not.toHaveBeenCalled()
+    })
+
+    it('новая стадия своей воронки (кэш стадий старый) — ждём молча, это не чужая воронка', async () => {
+      const id = sent(1, 501)
+      stageOf[501] = 'C9:FRESH'
+      expect(await syncOrders(deps)).toMatchObject({ ordered: 0, cancelled: 0 })
+      expect(deps.b24.stagesOf).not.toHaveBeenCalled()
+      expect(deps.orders.byId(id)!.error).toBeNull()
     })
 
     it('сделку унесли в чужую воронку: проиграна там — отмена; в работе — ждём с причиной в строке, 1С не трогаем', async () => {

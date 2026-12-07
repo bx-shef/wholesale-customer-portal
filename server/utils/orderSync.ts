@@ -30,7 +30,7 @@ import { sumMoney } from '../../shared/vat'
 export interface OrderSyncDeps {
   orders: OrderStore
   clients: ClientStore
-  b24: Pick<B24Orders, 'createDeal' | 'stages' | 'dealStage' | 'moveDeal' | 'comment'> & Partial<Pick<B24Orders, 'stagesOf'>>
+  b24: Pick<B24Orders, 'createDeal' | 'stages' | 'stagesOf' | 'dealStage' | 'moveDeal' | 'comment'>
   createOnecOrder: (order: OrderRequestT) => Promise<{ orderGuid: string, number: string, status: OrderStatusT, items: OrderLineFactT[] }>
   schedules: () => Promise<TripSchedule[]>
   /**
@@ -122,6 +122,7 @@ export async function syncOrders(deps: OrderSyncDeps): Promise<SyncSummary> {
   if (waiting.length) {
     const all = await getStages()
     const byId = new Map(all.map(s => [s.id, s]))
+    const ownCats = new Set(all.map(s => s.categoryId))
     let schedules: TripSchedule[] | null | undefined
     for (const row of waiting) {
       deps.orders.checked(row.id, iso)
@@ -134,8 +135,10 @@ export async function syncOrders(deps: OrderSyncDeps): Promise<SyncSummary> {
           continue
         }
         const own = byId.get(stageId)
+        // Новая стадия своей воронки (кэш стадий ещё старый) — не чужая воронка: ждём обновления кэша.
+        if (!own && ownCats.has(stageCategory(stageId))) continue
         // Сделку унесли из воронок ЛК — стадию узнаём по её воронке: проигрыш там тоже отмена.
-        const stage = own ?? (await deps.b24.stagesOf?.(stageCategory(stageId)))?.find(s => s.id === stageId)
+        const stage = own ?? (await deps.b24.stagesOf(stageCategory(stageId))).find(s => s.id === stageId)
         if (stage?.semantics === 'failure') {
           deps.orders.setStatus(row.id, 'cancelled', iso)
           summary.cancelled++
