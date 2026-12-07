@@ -4,21 +4,23 @@
  *
  * 1. Досылка: заявка без сделки (CRM упала, клиент закрыл вкладку) уходит в CRM сама; пауза между
  *    попытками растёт до часа.
- * 2. Подтверждение: менеджер перевёл сделку из первой рабочей стадии воронки «Заявки ЛК» в любую
- *    другую рабочую — заявка уходит заказом в 1С (`externalId` = номер заявки ЛК, тот же, что клиент видит в «Моих заявках»; повтор возвращает тот
+ * 2. Подтверждение: менеджер перевёл сделку дальше «Проявил активность» («Покупка инициирована»;
+ *    в прежней воронке «Заявки ЛК» — дальше первой рабочей) — заявка уходит заказом в 1С (`externalId` = номер заявки ЛК, тот же, что клиент видит в «Моих заявках»; повтор возвращает тот
  *    же заказ). Дата доставки пересчитывается на момент подтверждения (§8: успели до отсечки —
  *    ближайший рейс, нет — следующий). Сделка проиграна или удалена — заявка отменена, в 1С ничего.
  *    Сделки проверяются по кругу (давно не проверенные — первыми), не больше 50 за запуск.
  *    Событие `ONCRMDEALUPDATE` не используем: `event.bind` требует контекста приложения.
  * 3. Статусы 1С (`GET /orders/status` по курсору) → база ЛК, только вперёд по жизненному циклу;
  *    курсор зависит лишь от записи в базу, а не от CRM.
- * 4. Сообщение в сделку: где статус в базе опережает сообщённый — комментарий в ленте,
- *    «доставлена»/«отменена» — стадия успеха/провала. Сбой CRM повторяется следующим запуском.
+ * 4. Сообщение в сделку: где статус в базе опережает сообщённый — комментарий в ленте и стадия по
+ *    «Схеме 1» (`targetStage`: подтверждена → «Потребность выявлена», собрана → «Подготовлен к
+ *    отгрузке», в пути → «Отгружен», доставлена → успех, отменена → «Разовый отказ»). Сбой CRM повторяется следующим запуском.
  */
 import type { OrderLineFactT, OrderRequestT, OrderStatusRowT, OrderStatusT } from '../../shared/onec/schemas'
 import { neutralizeBb } from '../../shared/cart'
 import { MINSK_OFFSET_MIN, nextDelivery, type TripSchedule } from '../../shared/delivery'
 import type { DealStage, B24Orders } from '../services/b24Orders'
+import { isConfirmedStage, shouldMove, stageCategory, targetStage } from '../../shared/dealFunnels'
 import { OnecError } from '../services/onec'
 import type { ClientStore } from './clients'
 import { cityInText, dealClientName, sendToCrm, type OrderItem, type OrderRowDb, type OrderStore } from './orders'
@@ -28,7 +30,7 @@ import { sumMoney } from '../../shared/vat'
 export interface OrderSyncDeps {
   orders: OrderStore
   clients: ClientStore
-  b24: Pick<B24Orders, 'createDeal' | 'stages' | 'dealStage' | 'moveDeal' | 'comment'>
+  b24: Pick<B24Orders, 'createDeal' | 'stages' | 'stagesOf' | 'dealStage' | 'moveDeal' | 'comment'>
   createOnecOrder: (order: OrderRequestT) => Promise<{ orderGuid: string, number: string, status: OrderStatusT, items: OrderLineFactT[] }>
   schedules: () => Promise<TripSchedule[]>
   /**
@@ -119,9 +121,8 @@ export async function syncOrders(deps: OrderSyncDeps): Promise<SyncSummary> {
   const waiting = deps.onecOrders === false ? [] : deps.orders.awaitingConfirmation()
   if (waiting.length) {
     const all = await getStages()
-    const initial = all.find(s => s.semantics === 'process')
-    if (!initial) throw new Error('Deal category has no working stages')
     const byId = new Map(all.map(s => [s.id, s]))
+    const ownCats = new Set(all.map(s => s.categoryId))
     let schedules: TripSchedule[] | null | undefined
     for (const row of waiting) {
       deps.orders.checked(row.id, iso)
@@ -133,15 +134,30 @@ export async function syncOrders(deps: OrderSyncDeps): Promise<SyncSummary> {
           summary.cancelled++
           continue
         }
-        const stage = byId.get(stageId)
-        // Чужая воронка или неизвестная семантика — заказ не создаём: лучше подождать человека, чем
-        // отправить в 1С проигранную сделку.
-        if (!stage || stage.semantics === 'unknown' || stage.id === initial.id) continue
-        if (stage.semantics === 'failure') {
+        const own = byId.get(stageId)
+        // Новая стадия своей воронки (кэш стадий ещё старый) — не чужая воронка: ждём обновления кэша.
+        if (!own && ownCats.has(stageCategory(stageId))) continue
+        // Сделку унесли из воронок ЛК — стадию узнаём по её воронке: проигрыш там тоже отмена.
+        const stage = own ?? (await deps.b24.stagesOf(stageCategory(stageId))).find(s => s.id === stageId)
+        if (stage?.semantics === 'failure') {
           deps.orders.setStatus(row.id, 'cancelled', iso)
           summary.cancelled++
           continue
         }
+        if (!own) {
+          // Чужая воронка: заказ в 1С не создаём, но и не молчим — причина в строке заявки и в
+          // журнале; менеджер вернёт сделку или проиграет её (тогда — отмена выше).
+          const why = `deal in another funnel: ${stageId}`.slice(0, 200)
+          if (row.error !== why) {
+            deps.orders.note(row.id, why, iso)
+            console.error(`[orders:sync] order ${row.id}: ${why}`)
+          }
+          continue
+        }
+        // Подтверждение — сделка дальше начальной стадии своей воронки («Покупка инициирована» и
+        // дальше). Чужая воронка, «База клиентов», незнакомая семантика — ждём человека: лучше
+        // подождать, чем отправить в 1С не ту сделку.
+        if (!isConfirmedStage(stage, all)) continue
         // Дата — на момент подтверждения: менеджер мог подтвердить уже после отсечки.
         if (schedules === undefined) schedules = await deps.schedules().catch(() => null)
         const client = deps.clients.get(row.client_guid)
@@ -242,10 +258,12 @@ export async function reportToCrm(deps: Pick<OrderSyncDeps, 'orders' | 'b24'>, g
   for (const row of deps.orders.crmBehind()) {
     try {
       const status = row.status as OrderStatusT
-      if (status === 'delivered' || status === 'cancelled') {
-        const target = (await getStages()).find(s => s.semantics === (status === 'delivered' ? 'success' : 'failure'))
-        if (target) await deps.b24.moveDeal(row.deal_id!, target.id)
-      }
+      // Стадия — по «Схеме 1» (в прежней воронке — только закрытие), только вперёд и только открытая.
+      const all = await getStages()
+      const stageId = await deps.b24.dealStage(row.deal_id!)
+      const current = all.find(s => s.id === stageId)
+      const target = current && targetStage(all, current.categoryId, status)
+      if (target && shouldMove(current, target)) await deps.b24.moveDeal(row.deal_id!, target.id)
       const number = neutralizeBb(row.onec_number ?? '')
       const text = row.crm_status === null
         ? `Заказ в 1С создан: № ${number}. Статус: ${ONEC_STATUS_LABEL[status] ?? status}.`

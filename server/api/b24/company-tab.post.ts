@@ -23,6 +23,7 @@ export default defineEventHandler(async (event) => {
     dir: useAccessDirectory(),
     listCompanyContacts: (id, call) => listCompanyContacts(call, id),
     forgetAccess: forgetAccessCheck,
+    onIssued: ensureClientDealAfterIssue,
   })
   if (result.status !== 200) throw createError({ statusCode: result.status, message: (result.body as { error: string }).error })
   return result.body

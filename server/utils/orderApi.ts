@@ -56,6 +56,20 @@ export function useB24Orders(): B24Orders {
   return b24.api
 }
 
+/**
+ * Ключ выдан: открытой сделки у клиента нет — новая в А_ФЕРМЕРЫ на «Проявил активность» (2795).
+ * Сбой — только в журнал: ключ уже выдан, сделку менеджер заведёт и сам.
+ */
+export async function ensureClientDealAfterIssue(companyId: number): Promise<void> {
+  try {
+    const title = (await useAccessDirectory().getCompany(companyId))?.title ?? `Компания ${companyId}`
+    await useB24Orders().ensureClientDeal(companyId, `Доступ в ЛК: ${title}`)
+  }
+  catch (e) {
+    console.error(`[access] client deal for company ${companyId}: ${(e as Error).name}`)
+  }
+}
+
 /** График доставки — из базы ЛК (его привозит из 1С `sync:schedule`): к 1С и CRM не ходим. */
 export function cachedSchedules(): Promise<TripSchedule[]> {
   // График из env (`DELIVERY_SCHEDULE`, табличка логиста) главнее графика из 1С: в 1С его нет (#45).

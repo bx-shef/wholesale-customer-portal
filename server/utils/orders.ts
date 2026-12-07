@@ -166,6 +166,8 @@ export interface OrderRowDb {
   crm_status: string | null
   checked_at: string | null
   attempts: number
+  /** Класс последнего сбоя или причина ожидания (сделка в чужой воронке). */
+  error?: string | null
   /** Строки заказа 1С (JSON `OnecLine[]`) — состав после правок менеджера (2797). */
   onec_lines?: string | null
   onec_total?: number | null

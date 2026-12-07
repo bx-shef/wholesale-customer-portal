@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { describe, expect, it, vi } from 'vitest'
 import { migrate } from '../server/db/sqlite'
 import { acceptInstall, loadAppAuth, parseInstallPayload, safeServerEndpoint, saveAppAuth, type InstallPayload, type TokenFetch } from '../server/utils/b24AppAuth'
-import { DEAL_CATEGORY_NAME, SMART_PROCESSES, spFieldName } from '../shared/b24Setup'
+import { SMART_PROCESSES, spFieldName } from '../shared/b24Setup'
 import { readPortalState, runSetup } from '../shared/b24SetupRun'
 
 const CREDS = { clientId: 'local.abc', clientSecret: 's3cret' }
@@ -93,7 +93,7 @@ function fakePortal(opts: { extraTypes?: number } = {}) {
         state.fields.set(id, [...(state.fields.get(id) ?? []), f.fieldName])
         return { field: {} }
       }
-      case 'crm.category.add': state.categories.push(DEAL_CATEGORY_NAME)
+      case 'crm.category.add': state.categories.push('Заявки ЛК')
         return { category: {} }
       default: throw new Error(`unexpected ${method}`)
     }

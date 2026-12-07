@@ -28,7 +28,8 @@ export interface SmartProcessSpec {
   fields: SpFieldSpec[]
 }
 
-export const DEAL_CATEGORY_NAME = 'Заявки ЛК'
+// Своей воронки ЛК больше не создаёт: заявки идут в воронки клиента А_ФЕРМЕРЫ / В_ФЕРМЕРЫ
+// (задача 2795, shared/dealFunnels.ts); прежняя «Заявки ЛК» переименована в «Заявки ЛК (deprecated)».
 
 export const SMART_PROCESSES: SmartProcessSpec[] = [
   {
@@ -82,10 +83,6 @@ export function planSetup(state: PortalState): { calls: RestCall[], pending: str
         },
       })
     }
-  }
-
-  if (!state.dealCategoryNames.includes(DEAL_CATEGORY_NAME)) {
-    calls.push({ method: 'crm.category.add', params: { entityTypeId: 2, fields: { name: DEAL_CATEGORY_NAME } } })
   }
 
   return { calls, pending }

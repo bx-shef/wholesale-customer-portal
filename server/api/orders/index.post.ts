@@ -1,4 +1,4 @@
-// Отправка заявки: сделка в воронке «Заявки ЛК» с товарами. Повтор с тем же requestId — та же заявка.
+// Отправка заявки: сделка клиента в воронке А_ФЕРМЕРЫ / В_ФЕРМЕРЫ с товарами (2795). Повтор с тем же requestId — та же заявка.
 export default defineEventHandler(async (event) => {
   const ctx = await orderContext(event)
   const body = await readBody(event) as { requestId?: unknown, addressGuid?: unknown, newAddress?: unknown, comment?: unknown }

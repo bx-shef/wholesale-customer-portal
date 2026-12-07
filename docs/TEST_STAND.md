@@ -1,6 +1,6 @@
 # Тестовая коробка Битрикс24
 
-> Last reviewed: 2026-10-22
+> Last reviewed: 2026-12-07
 
 Стенд для разработки ЛК — официальное Docker-окружение Битрикс
 [bitrix-tools/env-docker](https://github.com/bitrix-tools/env-docker) (поддерживает команда
@@ -33,7 +33,8 @@ BitrixVM (`docs/DEPLOY.md`, таргет 2).
    ```
 
    Создаётся: смарт-процесс «Доступ в ЛК» с полями,
-   воронка сделок «Заявки ЛК» (`shared/b24Setup.ts`). Вкладка `CRM_COMPANY_DETAIL_TAB` и
+   (`shared/b24Setup.ts`). Воронку сделок настройка не создаёт: заявки идут в воронки клиента
+   А_ФЕРМЕРЫ / В_ФЕРМЕРЫ со стадиями по «Схеме 1» — на стенде их заводят руками (`shared/dealFunnels.ts`). Вкладка `CRM_COMPANY_DETAIL_TAB` и
    `event.bind` — не вебхуком: им нужен контекст приложения (`docs/REST_METHODS.md`), это этап 2.
 7. График доставки и рейсы в Б24 не заполняются: они приходят из 1С — на стенде из мока
    (`docs/onec-contract.md` §2.8–2.9); из доставки по OData — только рейсы, при `ONEC_ODATA_TRIPS=true`,

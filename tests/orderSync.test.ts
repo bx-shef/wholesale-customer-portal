@@ -10,11 +10,11 @@ import type { OrderStatusRowT } from '../shared/onec/schemas'
 const g = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`
 const NOW = new Date('2026-10-12T10:00:00Z')
 const stages: DealStage[] = [
-  { id: 'C9:NEW', name: 'Новая', sort: 10, semantics: 'process' },
-  { id: 'C9:PREPARATION', name: 'Подтверждена', sort: 20, semantics: 'process' },
-  { id: 'C9:ODD', name: 'Странная', sort: 25, semantics: 'unknown' },
-  { id: 'C9:WON', name: 'Доставлена', sort: 30, semantics: 'success' },
-  { id: 'C9:LOSE', name: 'Отменена', sort: 40, semantics: 'failure' },
+  { id: 'C9:NEW', name: 'Новая', sort: 10, semantics: 'process', categoryId: 9 },
+  { id: 'C9:PREPARATION', name: 'Подтверждена', sort: 20, semantics: 'process', categoryId: 9 },
+  { id: 'C9:ODD', name: 'Странная', sort: 25, semantics: 'unknown', categoryId: 9 },
+  { id: 'C9:WON', name: 'Доставлена', sort: 30, semantics: 'success', categoryId: 9 },
+  { id: 'C9:LOSE', name: 'Отменена', sort: 40, semantics: 'failure', categoryId: 9 },
 ]
 const minskTueFri = [{ region: g(400), weekdays: [2, 5], cutoffDaysBefore: 1, cutoffMinutes: 16 * 60, arrivalFromMinutes: 600, arrivalToMinutes: 840, exceptions: [] }]
 const draft = (n: number, over: Partial<OrderDraft> = {}): OrderDraft => ({
@@ -41,6 +41,7 @@ describe('синхронизация заявок', () => {
       b24: {
         createDeal: vi.fn(async () => 501),
         stages: vi.fn(async () => stages),
+        stagesOf: vi.fn(async () => []),
         dealStage: vi.fn(async (id: number) => (id in stageOf ? stageOf[id]! : 'C9:NEW')),
         moveDeal: vi.fn(async () => {}),
         comment: vi.fn(async () => {}),
@@ -202,10 +203,36 @@ describe('синхронизация заявок', () => {
       expect(deps.orders.byId(b)!.status).toBe('new')
     })
 
-    it('в воронке нет рабочих стадий — ошибка, а не тихий пропуск', async () => {
+    it('в воронке нет рабочих стадий — ждём человека, в 1С ничего', async () => {
       sent(1, 501)
-      deps.b24.stages.mockResolvedValueOnce(stages.filter(s => s.semantics !== 'process'))
-      await expect(syncOrders(deps)).rejects.toThrow('no working stages')
+      stageOf[501] = 'C9:WON'
+      deps.b24.stages.mockResolvedValue(stages.filter(s => s.semantics !== 'process'))
+      expect(await syncOrders(deps)).toMatchObject({ ordered: 0, cancelled: 0 })
+      expect(deps.createOnecOrder).not.toHaveBeenCalled()
+    })
+
+    it('новая стадия своей воронки (кэш стадий старый) — ждём молча, это не чужая воронка', async () => {
+      const id = sent(1, 501)
+      stageOf[501] = 'C9:FRESH'
+      expect(await syncOrders(deps)).toMatchObject({ ordered: 0, cancelled: 0 })
+      expect(deps.b24.stagesOf).not.toHaveBeenCalled()
+      expect(deps.orders.byId(id)!.error).toBeNull()
+    })
+
+    it('сделку унесли в чужую воронку: проиграна там — отмена; в работе — ждём с причиной в строке, 1С не трогаем', async () => {
+      const lost = sent(1, 501)
+      const away = sent(2, 502)
+      stageOf[501] = 'C4:LOSE'
+      stageOf[502] = 'C4:WORK'
+      deps.b24.stagesOf = vi.fn(async (cat: number) => [
+        { id: 'C4:WORK', name: 'В работе', sort: 10, semantics: 'process' as const, categoryId: cat },
+        { id: 'C4:LOSE', name: 'Отказ', sort: 90, semantics: 'failure' as const, categoryId: cat },
+      ])
+      expect(await syncOrders(deps)).toMatchObject({ cancelled: 1, ordered: 0 })
+      expect(deps.b24.stagesOf).toHaveBeenCalledWith(4)
+      expect(deps.orders.byId(lost)!.status).toBe('cancelled')
+      expect(deps.orders.byId(away)).toMatchObject({ status: 'sent', error: 'deal in another funnel: C4:WORK' })
+      expect(deps.createOnecOrder).not.toHaveBeenCalled()
     })
   })
 
@@ -261,6 +288,35 @@ describe('синхронизация заявок', () => {
       const calls = deps.b24.comment.mock.calls.length
       expect(await reportToCrm(deps, async () => stages)).toBe(0)
       expect(deps.b24.comment.mock.calls.length).toBe(calls)
+    })
+
+    it('«Схема 1» (воронка C2): статус 1С двигает стадию только вперёд, закрытую сделку не трогает', async () => {
+      const farmer: DealStage[] = [
+        { id: 'C2:NEW', name: 'Проявил активность', sort: 20, semantics: 'process', categoryId: 2 },
+        { id: 'C2:INIT', name: 'Покупка инициирована', sort: 30, semantics: 'process', categoryId: 2 },
+        { id: 'C2:NEED', name: 'Потребность выявлена', sort: 40, semantics: 'process', categoryId: 2 },
+        { id: 'C2:READY', name: 'Подготовлен к отгрузке', sort: 50, semantics: 'process', categoryId: 2 },
+        { id: 'C2:SHIP', name: 'Отгружен', sort: 60, semantics: 'process', categoryId: 2 },
+        { id: 'C2:WON', name: 'Сделка успешна', sort: 90, semantics: 'success', categoryId: 2 },
+        { id: 'C2:REF', name: 'Разовый отказ', sort: 15, semantics: 'failure', categoryId: 2 },
+      ]
+      await confirmed()
+      // Вперёд: «Покупка инициирована» → «Потребность выявлена».
+      stageOf[501] = 'C2:INIT'
+      applyOnecStatuses([status('confirmed')], deps)
+      await reportToCrm(deps, async () => farmer)
+      expect(deps.b24.moveDeal).toHaveBeenLastCalledWith(501, 'C2:NEED')
+      // Не назад: менеджер уже на «Отгружен», 1С говорит «собран».
+      deps.b24.moveDeal.mockClear()
+      stageOf[501] = 'C2:SHIP'
+      applyOnecStatuses([status('assembled')], deps)
+      await reportToCrm(deps, async () => farmer)
+      expect(deps.b24.moveDeal).not.toHaveBeenCalled()
+      // Закрытую не трогаем: сделка уже успешна, 1С отменила.
+      stageOf[501] = 'C2:WON'
+      applyOnecStatuses([status('cancelled')], deps)
+      await reportToCrm(deps, async () => farmer)
+      expect(deps.b24.moveDeal).not.toHaveBeenCalled()
     })
 
     it('сбой CRM при сообщении не теряется: следующий запуск сообщает снова', async () => {

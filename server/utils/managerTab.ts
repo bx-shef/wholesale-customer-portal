@@ -37,6 +37,8 @@ export interface TabDeps {
   listCompanyContacts: (companyId: number, call: B24Call) => Promise<ContactInfo[]>
   /** Сбросить кэш проверки ключа: отзыв и перевыпуск действуют сразу. */
   forgetAccess: (accessId?: number) => void
+  /** После выдачи ключа: нет сделки у клиента — завести (2795). Сбой выдачу не отменяет. */
+  onIssued?: (companyId: number) => Promise<unknown>
 }
 
 export interface TabContact extends ContactInfo {
@@ -123,6 +125,7 @@ export async function runTabAction(req: TabRequest, deps: TabDeps, now = new Dat
     const result = await issueAccessKey(deps.dir, { contactId: req.contactId, companyId: req.companyId }, now)
     if (!result.ok) return { status: 409, body: { error: ERRORS[result.error] } }
     deps.forgetAccess(result.accessId)
+    await deps.onIssued?.(req.companyId).catch(e => console.error(`[company-tab] client deal ${req.companyId}: ${(e as Error).name}`))
     return { status: 200, body: { key: result.key, expiresAt: result.expiresAt } }
   }
 
