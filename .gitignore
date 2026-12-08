@@ -7,3 +7,6 @@ dist
 .env.*
 !.env.example
 *.log
+
+# Локальные клоны документации Битрикс (.bitrix-docs/, см. CLAUDE.md)
+.bitrix-docs/

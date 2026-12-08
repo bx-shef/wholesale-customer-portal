@@ -16,7 +16,7 @@
 0 .claude/*|docs/*|content/*|tests/*
 0 *.md
 
-# --- уровень 2: панель из пяти ---
+# --- уровень 2: двое проверяющих; панель из пяти — только деньги и лицензии ---
 2 tools/review-tier.*
 2 package.json|pnpm-lock.yaml
 2 Dockerfile|docker-compose*|Makefile|.env.example
