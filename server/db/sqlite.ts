@@ -210,6 +210,11 @@ export const MIGRATIONS: string[] = [
   `ALTER TABLE order_request ADD COLUMN onec_lines TEXT;
    ALTER TABLE order_request ADD COLUMN onec_total REAL;
    ALTER TABLE order_request ADD COLUMN lines_note TEXT;`,
+  // Дата платежа по остатку из 1С и что из неё уже в сделке; копия сделки роботом клиента разобрана
+  // (ТЗ клиента 08.12.2026).
+  `ALTER TABLE order_request ADD COLUMN payment_due TEXT;
+   ALTER TABLE order_request ADD COLUMN payment_due_crm TEXT;
+   ALTER TABLE order_request ADD COLUMN copy_done INTEGER NOT NULL DEFAULT 0;`,
 ]
 
 export function openDatabase(path: string): DatabaseSync {

@@ -57,6 +57,54 @@ export interface OrderRefs {
   settlement?: string | null
   address: string
   vat: Map<string, string>
+  /** Этапы графика оплаты соглашения: копируются в заказ (ответ программиста 1С 08.12.2026). */
+  paymentStages?: AgreementPaymentStage[]
+}
+
+/** Строка `Catalog_СоглашенияСКлиентами_ЭтапыГрафикаОплаты`. */
+export interface AgreementPaymentStage {
+  LineNumber?: string | number
+  ВариантОплаты?: string
+  Сдвиг?: string | number
+  ПроцентПлатежа?: number
+  ВариантОтсчета?: string
+}
+
+const addDays = (day: string, n: number) => new Date(Date.parse(`${day}T00:00:00Z`) + n * 86_400_000).toISOString().slice(0, 10)
+
+/**
+ * Этапы графика оплаты заказа по этапам соглашения (как заполняет 1С по соглашению; ответ
+ * программиста 1С 08.12.2026): вариант, сдвиг и процент — копией; дата — от даты заказа
+ * (`ОтДатыЗаказа`) или отгрузки (иначе) плюс сдвиг в календарных днях; сумма — доля итога, остаток
+ * копеек — последнему этапу. Итог неизвестен — без сумм: 1С посчитает сама. Окончательные даты 1С
+ * пересчитывает при проведении заказа или реализации. Этапов нет или процент не 100 — пусто:
+ * пусть 1С заполнит по соглашению сама, а не мы наполовину.
+ */
+export function paymentStagesFor(stages: AgreementPaymentStage[], at: { orderDay: string, shipmentDay: string, total?: number }): Record<string, unknown>[] {
+  const rows = [...stages].sort((x, y) => Number(x.LineNumber ?? 0) - Number(y.LineNumber ?? 0))
+  const pct = rows.reduce((n, r) => n + (Number(r.ПроцентПлатежа) || 0), 0)
+  if (!rows.length || Math.abs(pct - 100) > 0.001) return []
+  let left = at.total === undefined ? 0 : Math.round(at.total * 100)
+  return rows.map((r, i) => {
+    const shift = Math.max(0, Math.trunc(Number(r.Сдвиг) || 0))
+    const from = (r.ВариантОтсчета ?? '').trim() === 'ОтДатыЗаказа' ? at.orderDay : at.shipmentDay
+    const share = Number(r.ПроцентПлатежа) || 0
+    let sum: number | undefined
+    if (at.total !== undefined) {
+      const cents = i === rows.length - 1 ? left : Math.round(at.total * share)
+      left -= cents
+      sum = cents / 100
+    }
+    return {
+      LineNumber: String(i + 1),
+      ВариантОплаты: (r.ВариантОплаты ?? '').trim(),
+      ...((r.ВариантОтсчета ?? '').trim() ? { ВариантОтсчета: r.ВариантОтсчета!.trim() } : {}),
+      Сдвиг: String(shift),
+      ПроцентПлатежа: share,
+      ДатаПлатежа: `${addDays(from, shift)}T00:00:00`,
+      ...(sum === undefined ? {} : { СуммаПлатежа: sum }),
+    }
+  })
 }
 
 /**
@@ -90,10 +138,13 @@ export function orderLineAmounts(price: number, qty: number, vatRate: number | u
 export function orderBody(o: z.infer<typeof OrderRequest>, refs: OrderRefs, now: Date): Record<string, unknown> {
   const a = refs.agreement
   const shipment = `${o.deliveryDate}T00:00:00`
+  const docDate = new Date(now.getTime() + 3 * 3_600_000).toISOString().slice(0, 19)
+  const total = o.items.every(it => it.vatRate !== undefined) ? sumMoney(o.items.map(it => lineAmounts(it.price, it.qty, it.vatRate!).total)) : undefined
+  const stages = paymentStagesFor(refs.paymentStages ?? [], { orderDay: docDate.slice(0, 10), shipmentDay: o.deliveryDate, total })
   const keys = (fields: Record<string, string | null | undefined>) =>
     Object.fromEntries(Object.entries(fields).filter(([, v]) => v && v !== EMPTY_REF))
   return {
-    Date: new Date(now.getTime() + 3 * 3_600_000).toISOString().slice(0, 19),
+    Date: docDate,
     ...keys({
       Партнер_Key: o.clientGuid,
       Контрагент_Key: refs.counterparty,
@@ -125,7 +176,9 @@ export function orderBody(o: z.infer<typeof OrderRequest>, refs: OrderRefs, now:
       ДатаОтгрузки: shipment,
     })),
     // Итог документа — только когда ставка известна у всех строк, иначе его считает 1С.
-    ...(o.items.every(it => it.vatRate !== undefined) ? { СуммаДокумента: sumMoney(o.items.map(it => lineAmounts(it.price, it.qty, it.vatRate!).total)) } : {}),
+    ...(total === undefined ? {} : { СуммаДокумента: total }),
+    // График оплаты — по соглашению: без него у заказа нет «К оплате …», а у сделки — даты платежа.
+    ...(stages.length ? { ЭтапыГрафикаОплаты: stages } : {}),
   }
 }
 
@@ -265,7 +318,8 @@ export async function resolveOrderRefs(client: ODataClient, o: z.infer<typeof Or
   }
   const missing = items.filter(g => !found.has(g))
   if (missing.length) throw new OnecError('contract', `1C OData order: items not found: ${missing.length}`)
-  return { agreement, counterparty, warehouse, zone: ref(p?.ЗонаДоставки_Key), manager: ref(p?.ОсновнойМенеджер_Key), settlement: (dog?.ПорядокРасчетов ?? '').trim() || null, address: (row.Представление ?? '').trim(), vat }
+  const paymentStages = await client.list<AgreementPaymentStage>('Catalog_СоглашенияСКлиентами_ЭтапыГрафикаОплаты', { $select: 'Ref_Key,LineNumber,ВариантОплаты,Сдвиг,ПроцентПлатежа,ВариантОтсчета', $filter: `Ref_Key eq guid'${assertGuid(o.contractGuid)}'` })
+  return { agreement, counterparty, warehouse, zone: ref(p?.ЗонаДоставки_Key), manager: ref(p?.ОсновнойМенеджер_Key), settlement: (dog?.ПорядокРасчетов ?? '').trim() || null, address: (row.Представление ?? '').trim(), vat, paymentStages }
 }
 
 /**
@@ -357,19 +411,69 @@ export async function readOrderStatuses(client: ODataClient, now: Date): Promise
   catch (e) {
     console.warn(`[orders:odata] order lines unavailable, composition unchanged: ${(e as Error).name}`)
   }
+  // Дата платежа по остатку — только отгруженным и доставленным (ТЗ: «при переходе на Отгружен»):
+  // у реализации её считает 1С при проведении. Сбой — без даты, статусы идут.
+  let due = new Map<string, string>()
+  const shippedKeys = live.filter((d) => {
+    if (cancelled.has(keyOf(d))) return false
+    const st = orderStatusOf(d, states?.get(keyOf(d)), { trip: shipping.trips.get(keyOf(d)) })
+    return st === 'shipped' || st === 'delivered'
+  }).map(keyOf)
+  try {
+    due = await readPaymentDue(client, shippedKeys)
+  }
+  catch (e) {
+    console.warn(`[orders:odata] payment schedule unavailable, no payment date: ${(e as Error).name}`)
+  }
   return docs.flatMap((d) => {
     const k = keyOf(d)
     const row = orderStatusRow(d, `2000-01-01T00:00:00${ONEC_TZ}`, states?.get(k), { allLinesCancelled: cancelled.has(k), trip: shipping.trips.get(k) })
     if (!row) return []
     row.deliveryConfirmed = shipping.confirmed.has(row.orderGuid)
+    if (due.has(k)) row.paymentDue = due.get(k)!
     const own = lines?.get(k)
     if (own?.length) row.lines = orderLinesOf(own)
     const linesKey = row.lines ? createHash('sha1').update(row.lines.map(l => `${l.itemGuid}:${l.qty}:${l.price}:${l.cancelled ? 1 : 0}`).join('|')).digest('hex').slice(0, 12) : ''
     // Без DataVersion — пустая версия: такой заказ считается изменённым на каждом прогоне.
     // Подтверждение доставки и задание (статус, дата) — в версии через статус и дату отгрузки:
     // меняются по другим документам, а не по заказу.
-    return [{ row, version: d.DataVersion ? `${d.DataVersion}|${row.status}|${row.shipmentDate ?? ''}|${row.deliveryConfirmed ? 1 : 0}${linesKey ? `|${linesKey}` : ''}` : '' }]
+    // Дата платежа — тоже в версии: её пишет проведение реализации, а не правка заказа.
+    return [{ row, version: d.DataVersion ? `${d.DataVersion}|${row.status}|${row.shipmentDate ?? ''}|${row.deliveryConfirmed ? 1 : 0}${linesKey ? `|${linesKey}` : ''}${row.paymentDue ? `|${row.paymentDue}` : ''}` : '' }]
   })
+}
+
+/** Самая поздняя дата этапов графика оплаты по заказу; пустая дата 1С (`0001-…`) — не дата. */
+export function latestPaymentDay(rows: Array<{ key: string, ДатаПлатежа?: string }>): Map<string, string> {
+  const out = new Map<string, string>()
+  for (const r of rows) {
+    const day = (r.ДатаПлатежа ?? '').slice(0, 10)
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || day.startsWith('0001')) continue
+    if (!out.has(r.key) || day > out.get(r.key)!) out.set(r.key, day)
+  }
+  return out
+}
+
+/**
+ * Дата платежа по остатку для заказов: этапы графика оплаты реализаций по заказу (их даты 1С
+ * считает при проведении реализации — ответ программиста 1С 08.12.2026), у кого реализации с
+ * этапами нет — этапы самого заказа.
+ */
+export async function readPaymentDue(client: ODataClient, orders: string[]): Promise<Map<string, string>> {
+  if (!orders.length) return new Map()
+  const sale: Array<{ key: string, ДатаПлатежа?: string }> = []
+  for (const $filter of orFilters(orders.map(g => `Заказ eq ${orderRef(g)}`))) {
+    const rows = await client.list<{ Заказ?: string, ДатаПлатежа?: string }>('Document_РеализацияТоваровУслуг_ЭтапыГрафикаОплаты', { $select: 'Ref_Key,Заказ,ДатаПлатежа', $filter })
+    for (const r of rows) if (r.Заказ) sale.push({ key: r.Заказ.toLowerCase(), ДатаПлатежа: r.ДатаПлатежа })
+  }
+  const out = latestPaymentDay(sale)
+  const rest = orders.filter(g => !out.has(g))
+  const own: Array<{ key: string, ДатаПлатежа?: string }> = []
+  for (const $filter of orFilters(rest.map(g => `Ref_Key eq guid'${assertGuid(g)}'`))) {
+    const rows = await client.list<{ Ref_Key: string, ДатаПлатежа?: string }>('Document_ЗаказКлиента_ЭтапыГрафикаОплаты', { $select: 'Ref_Key,ДатаПлатежа', $filter })
+    for (const r of rows) own.push({ key: r.Ref_Key.toLowerCase(), ДатаПлатежа: r.ДатаПлатежа })
+  }
+  for (const [k, v] of latestPaymentDay(own)) out.set(k, v)
+  return out
 }
 
 /**

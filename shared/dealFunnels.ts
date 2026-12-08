@@ -88,8 +88,21 @@ export function shouldMove(current: FunnelStage | undefined, target: FunnelStage
   return target.semantics === 'failure' || target.sort > current.sort
 }
 
-/** `opportunity` — сумма сделки: не ноль — у сделки уже есть товары менеджера, её не занимаем. */
-export interface ClientDeal { id: number, categoryId: number, stageId: string, originatorId: string, opportunity: number }
+/** Источник сделок ЛК (`ORIGINATOR_ID`): по паре с `ORIGIN_ID` повтор находит уже созданную. */
+export const LK_ORIGINATOR = 'wholesale-portal'
+/** `ORIGIN_ID` сделки, заведённой при выдаче ключа: `access-{companyId}`. */
+export const KEY_DEAL_ORIGIN = 'access-'
+
+/**
+ * `opportunity` — сумма сделки: не ноль — у сделки уже есть товары менеджера, её не занимаем.
+ * `originId` — метка источника: у сделки выдачи ключа — `access-{companyId}`.
+ */
+export interface ClientDeal { id: number, categoryId: number, stageId: string, originatorId: string, opportunity: number, originId?: string }
+
+/** Своя сделка выдачи ключа без товаров: её может занять первая заявка клиента. */
+export function isKeyDeal(d: Pick<ClientDeal, 'originatorId' | 'originId' | 'opportunity'>): boolean {
+  return d.originatorId === LK_ORIGINATOR && (d.originId ?? '').startsWith(KEY_DEAL_ORIGIN) && !(d.opportunity > 0)
+}
 
 /**
  * Воронка по коду стадии: `C12:NEW` — 12, `NEW` (общая воронка) — 0. Сделку унесли в воронку, стадий
@@ -108,6 +121,8 @@ export type DealChoice =
 
 /**
  * Какую сделку занять под заявку (правила клиента, чат 03–04.12.2026), среди ОТКРЫТЫХ сделок компании:
+ * 0. Своя пустая сделка выдачи ключа (`access-…`) на «Проявил активность» в А или В — её и берём:
+ *    иначе у клиента остаются две сделки — пустая с ключа и с заявкой (компания 5794, 08.12.2026).
  * 1. Сделка на «Базе клиентов» в А_ФЕРМЕРЫ, иначе в В_ФЕРМЕРЫ — её и берём.
  * 2. Сделка в работе в А или В (другая стадия) — новая сделка в той же воронке.
  * 3. Сделка в РОЗНИЦА / ХАНТЕРЫ / НА ПРОРАБОТКУ — переносим её в А_ФЕРМЕРЫ.
@@ -119,6 +134,9 @@ export type DealChoice =
 export function chooseDeal(deals: ClientDeal[], f: Funnels, stages: FunnelStage[]): DealChoice {
   const free = deals.filter(d => !d.originatorId && !(d.opportunity > 0)).sort((x, y) => x.id - y.id)
   const farmers = [f.a, ...(f.b === null ? [] : [f.b])]
+  // 0. Своя пустая сделка выдачи ключа — первая заявка клиента занимает её, а не плодит вторую.
+  const keyDeal = deals.filter(d => isKeyDeal(d) && farmers.includes(d.categoryId) && d.stageId === stageByRole(stages, d.categoryId, 'activity')?.id).sort((x, y) => x.id - y.id)[0]
+  if (keyDeal) return { kind: 'reuse', dealId: keyDeal.id, categoryId: keyDeal.categoryId }
   for (const cat of farmers) {
     const base = stageByRole(stages, cat, 'base')
     const hit = base && free.find(d => d.categoryId === cat && d.stageId === base.id)
