@@ -85,7 +85,7 @@
 | Подтверждение | Б24 → прил. | `syncOrders` (`server/utils/orderSync.ts`) | опрос стадии `crm.item.get` (событие не используем: `event.bind` требует контекста приложения) | раз в 2 минуты |
 | Статус заявки | прил. → Б24 | `reportToCrm` (`server/utils/orderSync.ts`) | `crm.item.update` (стадия по «Схеме 1», только вперёд; отмена в 1С — с «Причиной отказа» «Отменен менеджером в 1С») + `crm.timeline.comment.add` | после статуса 1С |
 | Дата платежа | прил. → Б24 | `reportPaymentDue` (`server/utils/orderSync.ts`) | `crm.item.update` «Дата последнего платежа» — по остатку из графика оплаты 1С, только «Отгружен» и дальше | после статуса 1С |
-| Копия робота | прил. → Б24 | `clearRobotCopies` (`server/utils/orderSync.ts`) | копия закрытой сделки ЛК на «Базе клиентов»: `crm.deal.productrows.set` пусто + `crm.item.update` сумма 0 | час после закрытия |
+| Копия робота | прил. → Б24 | `clearRobotCopies` (`server/utils/orderSync.ts`) | копия закрытой сделки ЛК на «Базе клиентов»: `crm.deal.productrows.set` пусто + `crm.item.update` сумма 0 | до часа после закрытия |
 | Заказ звонка | прил. → Б24 | `b24_callback` | `crm.activity.todo.add` | по запросу |
 
 Телефония: «Позвонить менеджеру» — `tel:` на номер ответственного; «Заказать звонок» — дело ответственному.

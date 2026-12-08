@@ -503,6 +503,10 @@ describe('сделка в CRM', () => {
     it('прошлый круг убрал товары, а сумму не успел — дочищаем; чужой комментарий не трогаем', async () => {
       const half = await run([copy(90)], { 50: rows, 90: [] })
       expect(half.res).toBe('cleared')
+      // Без товаров и без нашего комментария — сумму вписал менеджер: не трогаем.
+      const manual = await run([copy(90, { COMMENTS: 'своё' })], { 50: rows, 90: [] })
+      expect(manual.res).toBe('none')
+      expect(writes(manual.calls)).toEqual([])
       const mine = await run([copy(90, { COMMENTS: 'своё' })], { 50: rows, 90: rows })
       expect(mine.res).toBe('cleared')
       expect(mine.calls.find(c => c.method === 'crm.item.update')!.params.fields).toEqual({ opportunity: 0 })

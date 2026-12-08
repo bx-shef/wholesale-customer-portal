@@ -398,11 +398,14 @@ export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
       if (!candidates.length) return 'none'
       const want = await rowsOf(dealId)
       if (!want.key) return 'none'
-      // Без товаров, но с суммой нашей — копия, которую прошлый круг не дочистил (сбой между шагами).
+      // Без товаров, но с суммой и комментарием нашей — копия, которую прошлый круг не дочистил (сбой
+      // между шагами; сумма и комментарий уходят одним вызовом). Без нашего комментария — не наша.
+      const ownComments = String(own.comments ?? '').trim()
       const hits: Record<string, unknown>[] = []
       for (const c of candidates) {
         const key = (await rowsOf(Number(c.ID))).key
-        if (key === want.key || key === '') hits.push(c)
+        const half = key === '' && !!ownComments && String(c.COMMENTS ?? '').trim() === ownComments
+        if (key === want.key || half) hits.push(c)
       }
       if (hits.length !== 1) {
         if (hits.length > 1) console.error(`[b24] deal ${dealId}: ${hits.length} robot copy candidates, none cleared`)
@@ -410,7 +413,6 @@ export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
       }
       const c = hits[0]!
       const id = Number(c.ID)
-      const ownComments = String(own.comments ?? '').trim()
       const sameComments = !!ownComments && String(c.COMMENTS ?? '').trim() === ownComments
       // Сначала товары (пока они есть, сумму считает портал), потом сумма и комментарий.
       await call('crm.deal.productrows.set', { id, rows: [] })

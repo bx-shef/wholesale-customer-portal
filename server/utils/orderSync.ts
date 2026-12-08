@@ -312,8 +312,9 @@ export async function reportPaymentDue(deps: Pick<OrderSyncDeps, 'orders' | 'b24
 
 /**
  * Копии закрытых сделок ЛК роботом клиента — без наших товаров (`clearRobotCopy`; окно копии — от
- * закрытия сделки в портале). Ищем час после закрытия заявки в ЛК, при любом исходе, кроме
- * «убрали», дальше не ищем: сделку, которую менеджер так и не закрыл, не опрашиваем сутки.
+ * закрытия сделки в портале). Копии нет через час после закрытия заявки в ЛК — больше не ищем.
+ * Сделка в портале ещё не закрыта (`open`) — ждём её закрытия до конца суточного окна: это один
+ * `crm.item.get` за круг, а копия появится только после закрытия.
  */
 export async function clearRobotCopies(deps: Pick<OrderSyncDeps, 'orders' | 'b24'>, now: Date): Promise<number> {
   let n = 0
@@ -321,7 +322,7 @@ export async function clearRobotCopies(deps: Pick<OrderSyncDeps, 'orders' | 'b24
     try {
       const res = await deps.b24.clearRobotCopy(row.deal_id!)
       if (res === 'cleared') n++
-      if (res === 'cleared' || now.getTime() - Date.parse(row.updated_at) > COPY_GIVE_UP_MS) deps.orders.copyDone(row.id)
+      if (res === 'cleared' || (res === 'none' && now.getTime() - Date.parse(row.updated_at) > COPY_GIVE_UP_MS)) deps.orders.copyDone(row.id)
     }
     catch (e) {
       console.error(`[orders:sync] robot copy ${row.id}: ${errKind(e)}`)

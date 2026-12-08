@@ -395,8 +395,11 @@ describe('синхронизация заявок', () => {
       deps.b24.clearRobotCopy.mockResolvedValueOnce('open')
       await clearRobotCopies(deps, new Date(closed + 30 * 60_000))
       expect(deps.orders.byId(id)!.copy_done).toBe(0)
-      // Час прошёл — хватит, даже если сделку так и не закрыли.
+      // Сделку в портале закроют позже часа — ждём: копия появится только после закрытия.
       deps.b24.clearRobotCopy.mockResolvedValueOnce('open')
+      await clearRobotCopies(deps, new Date(closed + 61 * 60_000))
+      expect(deps.orders.byId(id)!.copy_done).toBe(0)
+      // Час прошёл, копии нет — хватит.
       await clearRobotCopies(deps, new Date(closed + 61 * 60_000))
       expect(deps.orders.byId(id)!.copy_done).toBe(1)
       deps.b24.clearRobotCopy.mockClear()
