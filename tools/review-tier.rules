@@ -10,6 +10,8 @@
 # --- уровень 2 раньше *.md: выкладка и CI целиком, включая их документы ---
 0 .github/pull_request_template.md
 2 .github/*|deploy/*
+# настройки агента исполняют команды (хуки, разрешения) — не «навыки и документы»
+2 .claude/settings*.json
 
 # --- уровень 0: без ревью, только основная проверка ---
 0 .gitattributes
@@ -19,7 +21,7 @@
 # --- уровень 2: двое проверяющих; панель из пяти — только деньги и лицензии ---
 2 tools/review-tier.*
 2 package.json|pnpm-lock.yaml
-2 Dockerfile|docker-compose*|Makefile|.env.example
+2 Dockerfile|.dockerignore|docker-compose*|Makefile|.env.example
 2 server/utils/session.ts|server/utils/accessKeys.ts|server/utils/login.ts|server/utils/clientSession.ts
 2 server/utils/bearer.ts|server/utils/b24AppAuth.ts|server/utils/clientIp.ts|server/utils/rateLimit.ts|server/utils/env.ts
 2 server/mcp/*|server/api/auth/*|server/api/b24/*
@@ -35,7 +37,8 @@ case 0 docs/AGENT_RULES.md
 case 0 content/help/index.md
 case 0 tests/repoGuards.test.ts
 case 0 .claude/skills/review-panel/SKILL.md
-case 0 .claude/settings.json
+case 2 .claude/settings.json
+case 2 .dockerignore
 case 0 .gitattributes
 case 1 app/pages/cart.vue
 case 1 server/utils/catalog.ts
