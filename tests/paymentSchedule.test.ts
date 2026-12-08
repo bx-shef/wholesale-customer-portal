@@ -25,6 +25,12 @@ describe('этапы графика оплаты заказа по соглаш�
       .toEqual([{ LineNumber: '1', ВариантОплаты: 'Кредит', Сдвиг: '0', ПроцентПлатежа: 100, ДатаПлатежа: '2026-12-10T00:00:00' }])
   })
 
+  it('три равные доли: копейки целые, последнему — остаток, не меньше нуля', () => {
+    const three = [1, 2, 3].map(n => ({ LineNumber: n, ВариантОплаты: 'Кредит', ПроцентПлатежа: n === 3 ? 33.34 : 33.33 }))
+    expect(paymentStagesFor(three, { ...at, total: 100.01 }).map(r => r.СуммаПлатежа)).toEqual([33.33, 33.33, 33.35])
+    expect(paymentStagesFor(three, { ...at, total: 0.01 }).map(r => r.СуммаПлатежа)).toEqual([0, 0, 0.01])
+  })
+
   it('этапов нет или процент не 100 — пусто: 1С заполнит по соглашению сама', () => {
     expect(paymentStagesFor([], at)).toEqual([])
     expect(paymentStagesFor([{ ВариантОплаты: 'Кредит', ПроцентПлатежа: 99 }], at)).toEqual([])
@@ -57,14 +63,20 @@ describe('дата платежа по остатку из 1С', () => {
       const set = /standard\.odata\/([^?(]+)/.exec(url)![1]!
       asked.push(set)
       const data: Record<string, unknown[]> = {
-        Document_РеализацияТоваровУслуг_ЭтапыГрафикаОплаты: [{ Ref_Key: G(90), Заказ: G(1).toUpperCase(), ДатаПлатежа: '2026-12-30T00:00:00' }],
+        Document_РеализацияТоваровУслуг_ЭтапыГрафикаОплаты: [
+          { Ref_Key: G(90), Заказ: G(1).toUpperCase(), ДатаПлатежа: '2026-12-30T00:00:00' },
+          // Удалённая реализация с поздней датой и непроведённая — не в счёт.
+          { Ref_Key: G(91), Заказ: G(1), ДатаПлатежа: '2027-03-01T00:00:00' },
+          { Ref_Key: G(92), Заказ: G(2), ДатаПлатежа: '2027-03-01T00:00:00' },
+        ],
+        Document_РеализацияТоваровУслуг: [{ Ref_Key: G(90), Posted: true, DeletionMark: false }, { Ref_Key: G(91), Posted: true, DeletionMark: true }, { Ref_Key: G(92), Posted: false, DeletionMark: false }],
         Document_ЗаказКлиента_ЭтапыГрафикаОплаты: [{ Ref_Key: G(2), ДатаПлатежа: '2026-12-20T00:00:00' }],
       }
       return Response.json({ value: data[set] ?? [] })
     }
     const client = new ODataClient({ baseUrl: 'https://x/b/odata/standard.odata', auth: { kind: 'bearer', token: 't' }, fetch })
     expect(await readPaymentDue(client, [G(1), G(2)])).toEqual(new Map([[G(1), '2026-12-30'], [G(2), '2026-12-20']]))
-    expect(asked).toEqual(['Document_РеализацияТоваровУслуг_ЭтапыГрафикаОплаты', 'Document_ЗаказКлиента_ЭтапыГрафикаОплаты'])
+    expect(asked).toEqual(['Document_РеализацияТоваровУслуг_ЭтапыГрафикаОплаты', 'Document_РеализацияТоваровУслуг', 'Document_ЗаказКлиента_ЭтапыГрафикаОплаты'])
     expect(await readPaymentDue(client, [])).toEqual(new Map())
   })
 })

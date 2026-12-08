@@ -9,14 +9,15 @@ const PARTNER = G(1)
 const ADDR = addressGuid(PARTNER, G(60), 'Минск|ул. Ленина, 1')
 const req = (over: object = {}) => OrderRequest.parse({ externalId: '123', clientGuid: PARTNER, contractGuid: G(3), deliveryAddressGuid: ADDR, deliveryDate: '2026-10-25', comment: 'к обеду', items: [{ itemGuid: G(10), qty: 3, price: 12.5 }], ...over })
 
-function onec(over: { existing?: object[], agreementPartner?: string, agreementStatus?: string, items?: string[], extra?: Record<string, unknown[]> } = {}) {
+function onec(over: { existing?: object[], agreementPartner?: string, agreementStatus?: string, items?: string[], extra?: Record<string, unknown[]>, post?: (body: Record<string, unknown>) => Response, fail?: string[] } = {}) {
   const calls: Array<{ method: string, url: string, body?: unknown, headers?: Record<string, string> }> = []
   const fetch: typeof globalThis.fetch = async (u, init) => {
     const url = decodeURIComponent(String(u))
     const method = init?.method ?? 'GET'
     calls.push({ method, url, body: init?.body ? JSON.parse(String(init.body)) : undefined, headers: init?.headers as Record<string, string> })
     const set = /standard\.odata\/([^?(]+)/.exec(url)![1]!
-    if (method === 'POST') return Response.json({ Ref_Key: G(77), Number: 'ЗК-0001' }, { status: 201 })
+    if (method === 'POST') return over.post ? over.post(JSON.parse(String(init!.body))) : Response.json({ Ref_Key: G(77), Number: 'ЗК-0001' }, { status: 201 })
+    if (over.fail?.includes(set)) return new Response('no', { status: 500 })
     const data: Record<string, unknown[]> = {
       Document_ЗаказКлиента: over.existing ?? [],
       Catalog_СоглашенияСКлиентами: [{ Ref_Key: G(3), Статус: over.agreementStatus ?? 'Действует', Партнер_Key: over.agreementPartner ?? PARTNER, Валюта_Key: G(40), Договор_Key: G(4), Организация_Key: G(5), ВидЦен_Key: G(30) }],
@@ -429,5 +430,34 @@ describe('статусы по 1С: задание на перевозку и о�
     expect(rows[0]!.row.status).toBe('shipped')
     expect(String(warn.mock.calls[0]![0])).not.toContain('ЛК-55')
     warn.mockRestore()
+  })
+})
+
+describe('заказ по OData: график оплаты из соглашения (08.12.2026)', () => {
+  const stages = { Catalog_СоглашенияСКлиентами_ЭтапыГрафикаОплаты: [{ Ref_Key: G(3), LineNumber: '1', ВариантОплаты: 'Кредит', ВариантОтсчета: 'ОтДатыОтгрузки', Сдвиг: '14', ПроцентПлатежа: 100 }] }
+  const posts = (calls: Array<{ method: string, body?: unknown }>) => calls.filter(c => c.method === 'POST').map(c => c.body as Record<string, unknown>)
+
+  it('этапы соглашения — в заказ', async () => {
+    const t = onec({ extra: stages })
+    await createOdataOrder(t.client, req(), opts)
+    expect(posts(t.calls)[0]!.ЭтапыГрафикаОплаты).toMatchObject([{ ВариантОплаты: 'Кредит', ДатаПлатежа: '2026-11-08T00:00:00' }])
+  })
+
+  it('1С отвергла тело с графиком (400) — повтор без графика; заказ всё равно создан', async () => {
+    const t = onec({ extra: stages, post: b => (b.ЭтапыГрафикаОплаты ? new Response('{"odata.error":{}}', { status: 400 }) : Response.json({ Ref_Key: G(77), Number: 'ЗК-0002' }, { status: 201 })) })
+    expect(await createOdataOrder(t.client, req(), opts)).toMatchObject({ number: 'ЗК-0002' })
+    const p = posts(t.calls)
+    expect(p).toHaveLength(2)
+    expect(p[1]).not.toHaveProperty('ЭтапыГрафикаОплаты')
+    // Без графика 400 — не наша беда: без повтора.
+    const u = onec({ post: () => new Response('{}', { status: 400 }) })
+    await expect(createOdataOrder(u.client, req(), opts)).rejects.toThrow('400')
+    expect(posts(u.calls)).toHaveLength(1)
+  })
+
+  it('этапы соглашения не читаются — заказ без графика', async () => {
+    const t = onec({ extra: stages, fail: ['Catalog_СоглашенияСКлиентами_ЭтапыГрафикаОплаты'] })
+    expect(await createOdataOrder(t.client, req(), opts)).toMatchObject({ number: 'ЗК-0001' })
+    expect(posts(t.calls)[0]).not.toHaveProperty('ЭтапыГрафикаОплаты')
   })
 })

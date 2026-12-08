@@ -91,7 +91,8 @@ export function paymentStagesFor(stages: AgreementPaymentStage[], at: { orderDay
     const share = Number(r.ПроцентПлатежа) || 0
     let sum: number | undefined
     if (at.total !== undefined) {
-      const cents = i === rows.length - 1 ? left : Math.round(at.total * share)
+      // Доля — от целых копеек; последнему — остаток, но не меньше нуля.
+      const cents = i === rows.length - 1 ? Math.max(0, left) : Math.min(Math.max(0, left), Math.round(Math.round(at.total * 100) * share / 100))
       left -= cents
       sum = cents / 100
     }
@@ -318,7 +319,14 @@ export async function resolveOrderRefs(client: ODataClient, o: z.infer<typeof Or
   }
   const missing = items.filter(g => !found.has(g))
   if (missing.length) throw new OnecError('contract', `1C OData order: items not found: ${missing.length}`)
-  const paymentStages = await client.list<AgreementPaymentStage>('Catalog_СоглашенияСКлиентами_ЭтапыГрафикаОплаты', { $select: 'Ref_Key,LineNumber,ВариантОплаты,Сдвиг,ПроцентПлатежа,ВариантОтсчета', $filter: `Ref_Key eq guid'${assertGuid(o.contractGuid)}'` })
+  // График оплаты — не повод не создать заказ: сбой чтения — заказ без него, 1С заполнит по соглашению сама.
+  let paymentStages: AgreementPaymentStage[] = []
+  try {
+    paymentStages = await client.list<AgreementPaymentStage>('Catalog_СоглашенияСКлиентами_ЭтапыГрафикаОплаты', { $select: 'Ref_Key,LineNumber,ВариантОплаты,Сдвиг,ПроцентПлатежа,ВариантОтсчета', $filter: `Ref_Key eq guid'${assertGuid(o.contractGuid)}'` })
+  }
+  catch (e) {
+    console.warn(`[orders:odata] agreement payment stages unavailable, order without them: ${(e as Error).name}`)
+  }
   return { agreement, counterparty, warehouse, zone: ref(p?.ЗонаДоставки_Key), manager: ref(p?.ОсновнойМенеджер_Key), settlement: (dog?.ПорядокРасчетов ?? '').trim() || null, address: (row.Представление ?? '').trim(), vat, paymentStages }
 }
 
@@ -347,7 +355,19 @@ export async function createOdataOrder(client: ODataClient, input: z.input<typeo
     return OrderCreated.parse({ orderGuid: existing.Ref_Key.toLowerCase(), number: (existing.Number ?? '').trim() || mark, status: orderStatusOf(existing), items: facts })
   }
   const refs = await resolveOrderRefs(client, o, { warehouseNames: opts.warehouseNames, today })
-  const created = await client.send<OrderDocRow>('POST', encodeURIComponent(ORDER_SET), ORDER_SET, orderBody(o, refs, now))
+  let created: OrderDocRow | null | undefined
+  try {
+    created = await client.send<OrderDocRow>('POST', encodeURIComponent(ORDER_SET), ORDER_SET, orderBody(o, refs, now))
+  }
+  catch (e) {
+    // 1С отвергла тело (400), а в нём наш график оплаты — повтор без графика: заказ важнее, график
+    // 1С заполнит по соглашению сама. Перед повтором — нет ли уже заказа (повтор без дубля).
+    if (!(e instanceof OnecError && e.status === 400 && refs.paymentStages?.length)) throw e
+    console.warn('[orders:odata] order with payment stages rejected (400), retrying without them')
+    const again = await one<OrderDocRow>(client, ORDER_SET, `НомерПоДаннымКлиента eq '${mark}'`, 'Ref_Key,Number,DeletionMark,Posted,Статус,НомерПоДаннымКлиента,Партнер_Key', 'Number')
+    if (again) return OrderCreated.parse({ orderGuid: again.Ref_Key.toLowerCase(), number: (again.Number ?? '').trim() || mark, status: orderStatusOf(again), items: facts })
+    created = await client.send<OrderDocRow>('POST', encodeURIComponent(ORDER_SET), ORDER_SET, orderBody(o, { ...refs, paymentStages: [] }, now))
+  }
   if (!created?.Ref_Key) throw new OnecError('contract', '1C OData order: no Ref_Key in response')
   return OrderCreated.parse({ orderGuid: assertGuid(created.Ref_Key).toLowerCase(), number: (created.Number ?? '').trim() || mark, status: 'new', items: facts })
 }
@@ -454,18 +474,25 @@ export function latestPaymentDay(rows: Array<{ key: string, ДатаПлатеж
 }
 
 /**
- * Дата платежа по остатку для заказов: этапы графика оплаты реализаций по заказу (их даты 1С
- * считает при проведении реализации — ответ программиста 1С 08.12.2026), у кого реализации с
- * этапами нет — этапы самого заказа.
+ * Дата платежа по остатку для заказов: этапы графика оплаты проведённых реализаций по заказу (их
+ * даты 1С считает при проведении реализации — ответ программиста 1С 08.12.2026), у кого такой
+ * реализации с этапами нет — этапы самого заказа.
  */
 export async function readPaymentDue(client: ODataClient, orders: string[]): Promise<Map<string, string>> {
   if (!orders.length) return new Map()
-  const sale: Array<{ key: string, ДатаПлатежа?: string }> = []
+  const stages: Array<{ doc: string, key: string, ДатаПлатежа?: string }> = []
   for (const $filter of orFilters(orders.map(g => `Заказ eq ${orderRef(g)}`))) {
-    const rows = await client.list<{ Заказ?: string, ДатаПлатежа?: string }>('Document_РеализацияТоваровУслуг_ЭтапыГрафикаОплаты', { $select: 'Ref_Key,Заказ,ДатаПлатежа', $filter })
-    for (const r of rows) if (r.Заказ) sale.push({ key: r.Заказ.toLowerCase(), ДатаПлатежа: r.ДатаПлатежа })
+    const rows = await client.list<{ Ref_Key: string, Заказ?: string, ДатаПлатежа?: string }>('Document_РеализацияТоваровУслуг_ЭтапыГрафикаОплаты', { $select: 'Ref_Key,Заказ,ДатаПлатежа', $filter })
+    for (const r of rows) if (r.Заказ) stages.push({ doc: r.Ref_Key.toLowerCase(), key: r.Заказ.toLowerCase(), ДатаПлатежа: r.ДатаПлатежа })
   }
-  const out = latestPaymentDay(sale)
+  // Только проведённые и не помеченные на удаление реализации: черновик или удалённая с поздней
+  // датой не должны сдвинуть дату платежа.
+  const live = new Set<string>()
+  for (const $filter of orFilters([...new Set(stages.map(r => r.doc))].map(g => `Ref_Key eq guid'${assertGuid(g)}'`))) {
+    const docs = await client.list<{ Ref_Key: string, Posted?: boolean, DeletionMark?: boolean }>('Document_РеализацияТоваровУслуг', { $select: 'Ref_Key,Posted,DeletionMark', $filter })
+    for (const d of docs) if (d.Posted && !d.DeletionMark) live.add(d.Ref_Key.toLowerCase())
+  }
+  const out = latestPaymentDay(stages.filter(r => live.has(r.doc)))
   const rest = orders.filter(g => !out.has(g))
   const own: Array<{ key: string, ДатаПлатежа?: string }> = []
   for (const $filter of orFilters(rest.map(g => `Ref_Key eq guid'${assertGuid(g)}'`))) {

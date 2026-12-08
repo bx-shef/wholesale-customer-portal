@@ -297,9 +297,11 @@ export async function reportPaymentDue(deps: Pick<OrderSyncDeps, 'orders' | 'b24
   let n = 0
   for (const row of deps.orders.paymentDueBehind()) {
     try {
-      if (!await deps.b24.setPaymentDue(row.deal_id!, row.payment_due!)) continue
+      // Поля нет — повторим, когда администратор его заведёт; сделка не наша или удалена — больше не пишем.
+      const res = await deps.b24.setPaymentDue(row.deal_id!, row.payment_due!)
+      if (res === 'nofield') continue
       deps.orders.paymentDueReported(row.id, row.payment_due!)
-      n++
+      if (res === 'written') n++
     }
     catch (e) {
       console.error(`[orders:sync] payment date ${row.id}: ${errKind(e)}`)
@@ -308,22 +310,18 @@ export async function reportPaymentDue(deps: Pick<OrderSyncDeps, 'orders' | 'b24
   return n
 }
 
-/** `ГГГГ-ММ-ДДTЧЧ:ММ:СС+00:00` — фильтр даты портала, без миллисекунд. */
-const b24Time = (ms: number) => `${new Date(ms).toISOString().slice(0, 19)}+00:00`
-
 /**
- * Копии закрытых сделок ЛК роботом клиента — без наших товаров (`clearRobotCopy`). Ищем сутки после
- * закрытия заявки; копии нет через час — больше не ищем. Окно поиска копии — с 10 минут до
- * закрытия заявки в ЛК: менеджер закрывает сделку раньше, чем ЛК это видит.
+ * Копии закрытых сделок ЛК роботом клиента — без наших товаров (`clearRobotCopy`; окно копии — от
+ * закрытия сделки в портале). Ищем час после закрытия заявки в ЛК, при любом исходе, кроме
+ * «убрали», дальше не ищем: сделку, которую менеджер так и не закрыл, не опрашиваем сутки.
  */
 export async function clearRobotCopies(deps: Pick<OrderSyncDeps, 'orders' | 'b24'>, now: Date): Promise<number> {
   let n = 0
   for (const row of deps.orders.closedForCopy(now)) {
     try {
-      const closedAt = Date.parse(row.updated_at)
-      const res = await deps.b24.clearRobotCopy(row.deal_id!, b24Time(closedAt - 10 * 60_000))
+      const res = await deps.b24.clearRobotCopy(row.deal_id!)
       if (res === 'cleared') n++
-      if (res === 'cleared' || (res === 'none' && now.getTime() - closedAt > COPY_GIVE_UP_MS)) deps.orders.copyDone(row.id)
+      if (res === 'cleared' || now.getTime() - Date.parse(row.updated_at) > COPY_GIVE_UP_MS) deps.orders.copyDone(row.id)
     }
     catch (e) {
       console.error(`[orders:sync] robot copy ${row.id}: ${errKind(e)}`)
