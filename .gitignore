@@ -7,3 +7,9 @@ dist
 .env.*
 !.env.example
 *.log
+
+# Локальные клоны документации Битрикс (.bitrix-docs/, см. CLAUDE.md)
+.bitrix-docs/
+# Сторонние навыки (npx skills add) — не коммитим
+.agents/
+.claude/skills/bitrix-*
