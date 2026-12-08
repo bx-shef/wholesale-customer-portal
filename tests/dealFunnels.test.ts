@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { chooseDeal, isConfirmedStage, shouldMove, stageCategory, targetStage, type FunnelStage } from '../shared/dealFunnels'
+import { chooseDeal, isConfirmedStage, isKeyDeal, shouldMove, stageCategory, targetStage, type FunnelStage } from '../shared/dealFunnels'
 
 const st = (categoryId: number, id: string, name: string, sort: number, semantics: FunnelStage['semantics'] = 'process'): FunnelStage => ({ id, name, sort, semantics, categoryId })
 // А_ФЕРМЕРЫ (2), В_ФЕРМЕРЫ (12) — как на портале клиента; прежняя «Заявки ЛК» (14).
@@ -90,5 +90,28 @@ describe('стадии по «Схеме 1»', () => {
     // Провал с SORT меньше текущей стадии — всё равно закрываем: отмена не «назад».
     const early = { ...by('C2:REF'), sort: 5 }
     expect(shouldMove(by('C2:FIN'), early)).toBe(true)
+  })
+})
+
+describe('сделка выдачи ключа (компания 5794, 08.12.2026)', () => {
+  const key = (id: number, categoryId: number, stageId: string, opportunity = 0, originId = 'access-7') => ({ ...d(id, categoryId, stageId, 'wholesale-portal', opportunity), originId })
+
+  it('своя пустая сделка ключа на «Проявил активность» — первая заявка занимает её, даже если есть «База клиентов»', () => {
+    expect(chooseDeal([d(6, 2, 'C2:BASE'), key(9, 2, 'C2:NEW')], f, stages)).toEqual({ kind: 'reuse', dealId: 9, categoryId: 2 })
+    expect(chooseDeal([key(9, 12, 'C12:ACT')], f, stages)).toEqual({ kind: 'reuse', dealId: 9, categoryId: 12 })
+  })
+
+  it('с суммой, ушедшая дальше, чужая воронка или не ключ — по обычным правилам', () => {
+    expect(chooseDeal([key(9, 2, 'C2:NEW', 50)], f, stages)).toEqual({ kind: 'new', categoryId: 2 })
+    expect(chooseDeal([key(9, 2, 'C2:INIT')], f, stages)).toEqual({ kind: 'new', categoryId: 2 })
+    expect(chooseDeal([key(9, 4, 'C4:NEW')], f, stages)).toEqual({ kind: 'new', categoryId: 2 })
+    expect(chooseDeal([key(9, 2, 'C2:NEW', 0, 'req-1')], f, stages)).toEqual({ kind: 'new', categoryId: 2 })
+  })
+
+  it('isKeyDeal: только наш источник, метка access-, без суммы', () => {
+    expect(isKeyDeal({ originatorId: 'wholesale-portal', originId: 'access-7', opportunity: 0 })).toBe(true)
+    expect(isKeyDeal({ originatorId: 'ONE_C', originId: 'access-7', opportunity: 0 })).toBe(false)
+    expect(isKeyDeal({ originatorId: 'wholesale-portal', originId: 'access-7', opportunity: 0.01 })).toBe(false)
+    expect(isKeyDeal({ originatorId: 'wholesale-portal', opportunity: 0 })).toBe(false)
   })
 })

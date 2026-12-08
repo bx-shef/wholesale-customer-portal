@@ -4,12 +4,13 @@
  * ближайший «Заказать звонок» — делом ответственному за компанию.
  * Транспорт — `call(method, params)` (B24Hook), в тестах — подделка.
  */
-import { chooseDeal, FEEDER_FUNNELS, FUNNEL_A, FUNNEL_B, initialStage, LEGACY_FUNNEL, stageByRole, stageCategory, type ClientDeal, type FunnelStage } from '../../shared/dealFunnels'
+import { chooseDeal, FEEDER_FUNNELS, isKeyDeal, KEY_DEAL_ORIGIN, LK_ORIGINATOR, FUNNEL_A, FUNNEL_B, initialStage, LEGACY_FUNNEL, stageByRole, stageCategory, type ClientDeal, type FunnelStage } from '../../shared/dealFunnels'
+import { neutralizeBb } from '../../shared/cart'
 import { lineAmounts, sumMoney } from '../../shared/vat'
 import { isNotFound, type B24Call } from './b24Access'
 
 /** Источник сделок ЛК: по паре ORIGINATOR_ID + ORIGIN_ID повторная отправка находит уже созданную. */
-export const DEAL_ORIGINATOR = 'wholesale-portal'
+export const DEAL_ORIGINATOR = LK_ORIGINATOR
 
 /** Стадия воронки; `unknown` — семантика, которую мы не знаем: по такой стадии заказ не создаём. */
 export type DealStage = FunnelStage
@@ -32,6 +33,24 @@ export interface DealInput {
 export interface FunnelIds { a: number, b: number | null, feeders: number[], legacy: number | null }
 
 const stageEntity = (categoryId: number) => (categoryId === 0 ? 'DEAL_STAGE' : `DEAL_STAGE_${categoryId}`)
+
+/** Поля сделки клиента — по названию: коды пользовательских полей у портала свои (ТЗ 08.12.2026). */
+export const DEAL_FIELD_REASON = 'Причина отказа'
+export const REASON_CANCELLED_IN_1C = 'Отменен менеджером в 1С'
+export const DEAL_FIELD_PAYMENT_DUE = 'Дата последнего платежа'
+
+/** Что дописать в сделку вместе со стадией: причину отказа «из 1С» и дату платежа по остатку. */
+export interface DealExtras { cancelledIn1C?: boolean, paymentDue?: string | null }
+
+/** Итог разбора копии сделки роботом клиента. */
+export type CopyResult = 'cleared' | 'none' | 'open'
+
+/** Окно создания копии роботом от закрытия нашей сделки (`movedTime`): робот копирует за секунды. */
+export const COPY_BEFORE_MS = 60_000
+export const COPY_AFTER_MS = 10 * 60_000
+
+/** `ГГГГ-ММ-ДДTЧЧ:ММ:СС+00:00` — фильтр даты портала, без миллисекунд. */
+export const b24Time = (ms: number) => `${new Date(ms).toISOString().slice(0, 19)}+00:00`
 
 /** Сколько живут воронки и стадии в памяти: правку воронок администратором подхватываем без рестарта. */
 export const FUNNEL_TTL_MS = 10 * 60_000
@@ -105,6 +124,48 @@ export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
     return otherStages.get(categoryId)!()
   }
 
+  // Коды полей «Причина отказа» (и значения «Отменен менеджером в 1С») и «Дата последнего платежа».
+  // Нет поля или значения — null: заявка идёт, поле не пишем, в журнале одна строка за загрузку.
+  const getDealFields = cached(async () => {
+    const { fields } = await call('crm.item.fields', { entityTypeId: 2 }) as { fields: Record<string, { title?: string, type?: string, items?: { ID: string | number, VALUE: string }[] }> }
+    const norm = (v: string) => v.trim().toLowerCase().replace(/ё/g, 'е')
+    // Два поля с одним названием — не гадаем, какое: не пишем ни в одно.
+    const byTitle = (title: string) => {
+      const hits = Object.entries(fields).filter(([, f]) => norm(f.title ?? '') === norm(title))
+      return hits.length === 1 ? hits[0] : undefined
+    }
+    const reason = byTitle(DEAL_FIELD_REASON)
+    const value = reason?.[1].items?.find(i => norm(String(i.VALUE)) === norm(REASON_CANCELLED_IN_1C))
+    const due = byTitle(DEAL_FIELD_PAYMENT_DUE)
+    const out = {
+      reason: reason && value ? { key: reason[0], value: Number(value.ID) } : null,
+      paymentDue: due && due[1].type === 'date' ? due[0] : null,
+    }
+    if (!out.reason) console.error(`[b24] deal field «${DEAL_FIELD_REASON}» with «${REASON_CANCELLED_IN_1C}» not found or ambiguous`)
+    if (!out.paymentDue) console.error(`[b24] deal date field «${DEAL_FIELD_PAYMENT_DUE}» not found or ambiguous`)
+    return out
+  })
+
+  const extraFields = async (x: DealExtras): Promise<Record<string, unknown>> => {
+    if (!x.cancelledIn1C && !x.paymentDue) return {}
+    // Сбой чтения полей не держит стадию: она главнее причины и даты.
+    const f = await getDealFields().catch((e: unknown) => {
+      console.error(`[b24] crm.item.fields failed: ${e instanceof Error ? e.name : 'error'}`)
+      return { reason: null, paymentDue: null }
+    })
+    return {
+      ...(x.cancelledIn1C && f.reason ? { [f.reason.key]: f.reason.value } : {}),
+      ...(x.paymentDue && f.paymentDue ? { [f.paymentDue]: x.paymentDue } : {}),
+    }
+  }
+
+  /** Строки товаров сделки «название, количество, цена» по порядку — отпечаток для поиска копии. */
+  const rowsOf = async (dealId: number) => {
+    const rows = await call('crm.deal.productrows.get', { id: dealId }) as { PRODUCT_NAME?: string, QUANTITY?: number | string, PRICE?: number | string }[]
+    const list = rows.map(r => [String(r.PRODUCT_NAME ?? '').trim(), Number(r.QUANTITY ?? 0), Number(r.PRICE ?? 0)] as const)
+    return { list, key: list.length ? JSON.stringify([...list].sort()) : '' }
+  }
+
   const activityStage = async (categoryId: number) => {
     const st = stageByRole(await getStages(), categoryId, 'activity')
     if (!st) throw new Error(`Deal category ${categoryId} has no stage «Проявил активность»`)
@@ -117,12 +178,12 @@ export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
     const cats = new Set([f.a, ...(f.b === null ? [] : [f.b]), ...f.feeders])
     const rows = await call('crm.deal.list', {
       filter: { COMPANY_ID: companyId, CLOSED: 'N' },
-      select: ['ID', 'COMPANY_ID', 'CATEGORY_ID', 'STAGE_ID', 'ORIGINATOR_ID', 'OPPORTUNITY', 'CLOSED'],
+      select: ['ID', 'COMPANY_ID', 'CATEGORY_ID', 'STAGE_ID', 'ORIGINATOR_ID', 'ORIGIN_ID', 'OPPORTUNITY', 'CLOSED'],
     }) as Record<string, unknown>[]
     // Фильтр перепроверяем по ответу: портал мог его проигнорировать.
     return rows
       .filter(r => Number(r.COMPANY_ID) === companyId && r.CLOSED !== 'Y' && cats.has(Number(r.CATEGORY_ID)))
-      .map(r => ({ id: Number(r.ID), categoryId: Number(r.CATEGORY_ID), stageId: String(r.STAGE_ID ?? ''), originatorId: String(r.ORIGINATOR_ID ?? ''), opportunity: Number(r.OPPORTUNITY ?? 0) || 0 }))
+      .map(r => ({ id: Number(r.ID), categoryId: Number(r.CATEGORY_ID), stageId: String(r.STAGE_ID ?? ''), originatorId: String(r.ORIGINATOR_ID ?? ''), opportunity: Number(r.OPPORTUNITY ?? 0) || 0, originId: String(r.ORIGIN_ID ?? '') }))
   }
 
   /** Сделка целиком (`crm.item.get`); нет — null. */
@@ -219,7 +280,11 @@ export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
         const stageId = await activityStage(choice.categoryId)
         // Перед записью — свежий взгляд на сделку: метку уже поставил другой источник — не трогаем её.
         const before = choice.kind === 'reuse' ? await getDeal(choice.dealId) : null
-        const free = !!before && !String(before.originatorId ?? '')
+        // Свободна — без чужой метки; своя сделка выдачи ключа без товаров тоже свободна.
+        // Сделка ключа — только этой компании, своя метка `access-{companyId}` и всё ещё «Проявил активность».
+        const keyFree = !!before && isKeyDeal({ originatorId: String(before.originatorId ?? ''), originId: String(before.originId ?? ''), opportunity: Number(before.opportunity ?? 0) || 0 })
+          && String(before.originId) === `${KEY_DEAL_ORIGIN}${input.companyId}` && Number(before.companyId) === input.companyId && String(before.stageId) === stageId
+        const free = !!before && (!String(before.originatorId ?? '') || keyFree)
         if (choice.kind === 'reuse' && !free) console.error(`[b24] deal ${choice.dealId} already taken, creating a new one`)
         if (choice.kind === 'reuse' && free) {
           // Метка ORIGIN_ID — первым же вызовом: сбой дальше повторится на этой сделке, а не на новой.
@@ -257,7 +322,7 @@ export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
       return serial(companyId, async () => {
         if ((await openDeals(companyId)).length) return null
         const f = await getFunnels()
-        return newDeal({ TITLE: title, CATEGORY_ID: f.a, STAGE_ID: await activityStage(f.a), ORIGINATOR_ID: DEAL_ORIGINATOR, ORIGIN_ID: `access-${companyId}` }, companyId)
+        return newDeal({ TITLE: title, CATEGORY_ID: f.a, STAGE_ID: await activityStage(f.a), ORIGINATOR_ID: DEAL_ORIGINATOR, ORIGIN_ID: `${KEY_DEAL_ORIGIN}${companyId}` }, companyId)
       })
     },
 
@@ -275,8 +340,86 @@ export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
       return item?.stageId ? String(item.stageId) : null
     },
 
-    async moveDeal(dealId: number, stageId: string): Promise<void> {
-      await call('crm.item.update', { entityTypeId: 2, id: dealId, fields: { stageId } })
+    /** Стадия сделки и, по случаю, причина отказа «из 1С» и дата платежа — одной записью. */
+    async moveDeal(dealId: number, stageId: string, extras: DealExtras = {}): Promise<void> {
+      await call('crm.item.update', { entityTypeId: 2, id: dealId, fields: { stageId, ...(await extraFields(extras)) } })
+    },
+
+    /**
+     * Дата платежа по остатку в сделку без смены стадии. `written` — записали; `skip` — сделки нет
+     * или она уже не наша (метку источника сменили): больше не пишем; `nofield` — поля на портале нет.
+     */
+    async setPaymentDue(dealId: number, day: string): Promise<'written' | 'skip' | 'nofield'> {
+      const fields = await extraFields({ paymentDue: day })
+      if (!Object.keys(fields).length) return 'nofield'
+      const deal = await getDeal(dealId)
+      if (!deal || String(deal.originatorId ?? '') !== DEAL_ORIGINATOR) return 'skip'
+      await call('crm.item.update', { entityTypeId: 2, id: dealId, fields })
+      return 'written'
+    },
+
+    /**
+     * Копия закрытой сделки ЛК, которую робот клиента кладёт на «Базу клиентов» (ТЗ 08.12.2026):
+     * робот копирует и товары, а у сделки с товарами сумму считает портал — «Обнуление полей» её
+     * не обнуляет, и следующую заявку такая сделка не примет (с суммой не занимаем).
+     *
+     * Копия — открытая сделка той же компании и воронки на «Базе клиентов», без метки источника,
+     * созданная в окне закрытия нашей (`movedTime` −1 … +10 минут: робот копирует за секунды), с той
+     * же суммой и теми же товарами (название, количество, цена). Подходит ровно одна — убираем сумму,
+     * наш комментарий и товары, а в ленту копии пишем, что убрали. Две и больше — не трогаем ни одну.
+     * `open` — наша сделка ещё не закрыта (копии быть не может), `none` — копии нет или не уверены.
+     */
+    async clearRobotCopy(dealId: number): Promise<CopyResult> {
+      const own = await getDeal(dealId)
+      if (!own || String(own.originatorId ?? '') !== DEAL_ORIGINATOR) return 'none'
+      const sem = String(own.stageSemanticId ?? '')
+      if (sem !== 'S' && sem !== 'F') return 'open'
+      const moved = Date.parse(String(own.movedTime ?? ''))
+      if (Number.isNaN(moved)) return 'none'
+      const from = moved - COPY_BEFORE_MS
+      const to = moved + COPY_AFTER_MS
+      const categoryId = Number(own.categoryId)
+      const base = stageByRole(await getStages(), categoryId, 'base')
+      if (!base) return 'none'
+      const companyId = Number(own.companyId)
+      const ownSum = Math.round((Number(own.opportunity) || 0) * 100)
+      const rows = await call('crm.deal.list', {
+        filter: { COMPANY_ID: companyId, CATEGORY_ID: categoryId, STAGE_ID: base.id, CLOSED: 'N', '>=DATE_CREATE': b24Time(from), '<=DATE_CREATE': b24Time(to) },
+        select: ['ID', 'COMPANY_ID', 'CATEGORY_ID', 'STAGE_ID', 'ORIGINATOR_ID', 'OPPORTUNITY', 'COMMENTS', 'DATE_CREATE'],
+        order: { ID: 'ASC' },
+      }) as Record<string, unknown>[]
+      // Фильтр перепроверяем по ответу: портал мог его проигнорировать.
+      const candidates = rows.filter((r) => {
+        const created = Date.parse(String(r.DATE_CREATE ?? ''))
+        return Number(r.ID) !== dealId && Number(r.COMPANY_ID) === companyId && Number(r.CATEGORY_ID) === categoryId
+          && String(r.STAGE_ID) === base.id && !String(r.ORIGINATOR_ID ?? '') && ownSum > 0
+          && Math.round((Number(r.OPPORTUNITY) || 0) * 100) === ownSum && created >= from && created <= to
+      })
+      if (!candidates.length) return 'none'
+      const want = await rowsOf(dealId)
+      if (!want.key) return 'none'
+      // Без товаров, но с суммой и комментарием нашей — копия, которую прошлый круг не дочистил (сбой
+      // между шагами; сумма и комментарий уходят одним вызовом). Без нашего комментария — не наша.
+      const ownComments = String(own.comments ?? '').trim()
+      const hits: Record<string, unknown>[] = []
+      for (const c of candidates) {
+        const key = (await rowsOf(Number(c.ID))).key
+        const half = key === '' && !!ownComments && String(c.COMMENTS ?? '').trim() === ownComments
+        if (key === want.key || half) hits.push(c)
+      }
+      if (hits.length !== 1) {
+        if (hits.length > 1) console.error(`[b24] deal ${dealId}: ${hits.length} robot copy candidates, none cleared`)
+        return 'none'
+      }
+      const c = hits[0]!
+      const id = Number(c.ID)
+      const sameComments = !!ownComments && String(c.COMMENTS ?? '').trim() === ownComments
+      // Сначала товары (пока они есть, сумму считает портал), потом сумма и комментарий.
+      await call('crm.deal.productrows.set', { id, rows: [] })
+      await call('crm.item.update', { entityTypeId: 2, id, fields: { opportunity: 0, ...(sameComments ? { comments: '' } : {}) } })
+      const list = want.list.map(([name, qty]) => `${name} — ${qty}`).join('; ')
+      await call('crm.timeline.comment.add', { fields: { ENTITY_ID: id, ENTITY_TYPE: 'deal', COMMENT: neutralizeBb(`ЛК убрал из копии закрытой сделки №${dealId} товары и сумму${sameComments ? ' и комментарий заявки' : ''}: ${list}`) } })
+      return 'cleared'
     },
 
     async comment(dealId: number, text: string): Promise<void> {

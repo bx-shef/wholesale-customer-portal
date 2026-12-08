@@ -14,7 +14,10 @@
  *    курсор зависит лишь от записи в базу, а не от CRM.
  * 4. Сообщение в сделку: где статус в базе опережает сообщённый — комментарий в ленте и стадия по
  *    «Схеме 1» (`targetStage`: подтверждена → «Потребность выявлена», собрана → «Подготовлен к
- *    отгрузке», в пути → «Отгружен», доставлена → успех, отменена → «Разовый отказ»). Сбой CRM повторяется следующим запуском.
+ *    отгрузке», в пути → «Отгружен», доставлена → успех, отменена → «Разовый отказ» с причиной
+ *    «Отменен менеджером в 1С»). Дата платежа по остатку — в «Дату последнего платежа» отгруженной
+ *    сделки. Сбой CRM повторяется следующим запуском.
+ * 5. Копия закрытой сделки роботом клиента на «Базе клиентов» — без наших товаров и суммы.
  */
 import type { OrderLineFactT, OrderRequestT, OrderStatusRowT, OrderStatusT } from '../../shared/onec/schemas'
 import { neutralizeBb } from '../../shared/cart'
@@ -23,14 +26,14 @@ import type { DealStage, B24Orders } from '../services/b24Orders'
 import { isConfirmedStage, shouldMove, stageCategory, targetStage } from '../../shared/dealFunnels'
 import { OnecError } from '../services/onec'
 import type { ClientStore } from './clients'
-import { cityInText, dealClientName, sendToCrm, type OrderItem, type OrderRowDb, type OrderStore } from './orders'
+import { cityInText, COPY_GIVE_UP_MS, dealClientName, sendToCrm, type OrderItem, type OrderRowDb, type OrderStore } from './orders'
 import { lineChangesNote, onecLinesKey, type OnecLine } from '../../shared/orderLines'
 import { sumMoney } from '../../shared/vat'
 
 export interface OrderSyncDeps {
   orders: OrderStore
   clients: ClientStore
-  b24: Pick<B24Orders, 'createDeal' | 'stages' | 'stagesOf' | 'dealStage' | 'moveDeal' | 'comment'>
+  b24: Pick<B24Orders, 'createDeal' | 'stages' | 'stagesOf' | 'dealStage' | 'moveDeal' | 'comment' | 'setPaymentDue' | 'clearRobotCopy'>
   createOnecOrder: (order: OrderRequestT) => Promise<{ orderGuid: string, number: string, status: OrderStatusT, items: OrderLineFactT[] }>
   schedules: () => Promise<TripSchedule[]>
   /**
@@ -200,6 +203,9 @@ export async function syncOrders(deps: OrderSyncDeps): Promise<SyncSummary> {
   // 4. Сообщить в сделки то, что ещё не сообщено.
   summary.reported = await reportToCrm(deps, getStages)
   summary.reported += await reportLineChanges(deps)
+  summary.reported += await reportPaymentDue(deps)
+  // 5. Копия закрытой сделки роботом клиента — без наших товаров (ТЗ 08.12.2026).
+  await clearRobotCopies(deps, now)
   return summary
 }
 
@@ -213,6 +219,8 @@ export function applyOnecStatuses(rows: OrderStatusRowT[], deps: Pick<OrderSyncD
     deps.orders.setTrip(order.id, r.tripGuid)
     deps.orders.setDeliveryConfirmed(order.id, r.deliveryConfirmed === true)
     if (r.lines) applyOnecLines(order, r.lines, deps.orders)
+    // Дата платежа — и без смены статуса: 1С ставит её при проведении реализации.
+    if (r.paymentDue) deps.orders.setPaymentDue(order.id, r.paymentDue)
     if (!isForward(order.status, r.status)) continue
     deps.orders.applyStatus(order.id, r.status, r.shipmentDate, r.number, iso)
     applied++
@@ -263,7 +271,9 @@ export async function reportToCrm(deps: Pick<OrderSyncDeps, 'orders' | 'b24'>, g
       const stageId = await deps.b24.dealStage(row.deal_id!)
       const current = all.find(s => s.id === stageId)
       const target = current && targetStage(all, current.categoryId, status)
-      if (target && shouldMove(current, target)) await deps.b24.moveDeal(row.deal_id!, target.id)
+      // Отмена из 1С — с причиной «Отменен менеджером в 1С» (ТЗ 08.12.2026): в отчётах клиента
+      // отказ без причины не учитывается. Сделку, закрытую раньше менеджером, не трогаем.
+      if (target && shouldMove(current, target)) await deps.b24.moveDeal(row.deal_id!, target.id, { cancelledIn1C: status === 'cancelled' && target.semantics === 'failure' })
       const number = neutralizeBb(row.onec_number ?? '')
       const text = row.crm_status === null
         ? `Заказ в 1С создан: № ${number}. Статус: ${ONEC_STATUS_LABEL[status] ?? status}.`
@@ -277,6 +287,48 @@ export async function reportToCrm(deps: Pick<OrderSyncDeps, 'orders' | 'b24'>, g
     }
   }
   return reported
+}
+
+/**
+ * Дата платежа по остатку → «Дата последнего платежа» сделки (ТЗ 08.12.2026): только сделки из ЛК,
+ * только отгруженные и доставленные; поменялась в 1С — перепишем. Робот клиента ставит по ней дело.
+ */
+export async function reportPaymentDue(deps: Pick<OrderSyncDeps, 'orders' | 'b24'>): Promise<number> {
+  let n = 0
+  for (const row of deps.orders.paymentDueBehind()) {
+    try {
+      // Поля нет — повторим, когда администратор его заведёт; сделка не наша или удалена — больше не пишем.
+      const res = await deps.b24.setPaymentDue(row.deal_id!, row.payment_due!)
+      if (res === 'nofield') continue
+      deps.orders.paymentDueReported(row.id, row.payment_due!)
+      if (res === 'written') n++
+    }
+    catch (e) {
+      console.error(`[orders:sync] payment date ${row.id}: ${errKind(e)}`)
+    }
+  }
+  return n
+}
+
+/**
+ * Копии закрытых сделок ЛК роботом клиента — без наших товаров (`clearRobotCopy`; окно копии — от
+ * закрытия сделки в портале). Копии нет через час после закрытия заявки в ЛК — больше не ищем.
+ * Сделка в портале ещё не закрыта (`open`) — ждём её закрытия до конца суточного окна: это один
+ * `crm.item.get` за круг, а копия появится только после закрытия.
+ */
+export async function clearRobotCopies(deps: Pick<OrderSyncDeps, 'orders' | 'b24'>, now: Date): Promise<number> {
+  let n = 0
+  for (const row of deps.orders.closedForCopy(now)) {
+    try {
+      const res = await deps.b24.clearRobotCopy(row.deal_id!)
+      if (res === 'cleared') n++
+      if (res === 'cleared' || (res === 'none' && now.getTime() - Date.parse(row.updated_at) > COPY_GIVE_UP_MS)) deps.orders.copyDone(row.id)
+    }
+    catch (e) {
+      console.error(`[orders:sync] robot copy ${row.id}: ${errKind(e)}`)
+    }
+  }
+  return n
 }
 
 /** День заявки по Минску из `created_at` (ISO): «Дата по данным клиента» в заказе 1С. Не дата — не передаём. */

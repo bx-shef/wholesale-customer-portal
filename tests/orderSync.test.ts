@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { migrate } from '../server/db/sqlite'
 import { createClientStore } from '../server/utils/clients'
 import { createOrderStore, resendPauseMs, type OrderDraft } from '../server/utils/orders'
-import { applyOnecStatuses, deliveryDateFor, isForward, reportLineChanges, requestDay, reportToCrm, syncOrders, type OrderSyncDeps } from '../server/utils/orderSync'
+import { applyOnecStatuses, clearRobotCopies, deliveryDateFor, isForward, reportLineChanges, reportPaymentDue, requestDay, reportToCrm, syncOrders, type OrderSyncDeps } from '../server/utils/orderSync'
 import type { DealStage } from '../server/services/b24Orders'
 import type { OrderStatusRowT } from '../shared/onec/schemas'
 
@@ -45,6 +45,8 @@ describe('синхронизация заявок', () => {
         dealStage: vi.fn(async (id: number) => (id in stageOf ? stageOf[id]! : 'C9:NEW')),
         moveDeal: vi.fn(async () => {}),
         comment: vi.fn(async () => {}),
+        setPaymentDue: vi.fn(async (): Promise<'written' | 'skip' | 'nofield'> => 'written'),
+        clearRobotCopy: vi.fn(async (): Promise<'cleared' | 'none' | 'open'> => 'none'),
       },
       createOnecOrder: vi.fn(async (o: { items: { itemGuid: string, qty: number, price: number }[] }) => ({ orderGuid: g(900).toUpperCase(), number: 'ЛК-1', status: 'new' as const, items: o.items.map(i => ({ itemGuid: i.itemGuid, price: i.price, reserved: i.qty })) })),
       schedules: vi.fn(async () => minskTueFri),
@@ -284,7 +286,7 @@ describe('синхронизация заявок', () => {
       expect(deps.b24.moveDeal).not.toHaveBeenCalled()
       applyOnecStatuses([status('delivered')], deps)
       await reportToCrm(deps, async () => stages)
-      expect(deps.b24.moveDeal).toHaveBeenCalledWith(501, 'C9:WON')
+      expect(deps.b24.moveDeal).toHaveBeenCalledWith(501, 'C9:WON', { cancelledIn1C: false })
       const calls = deps.b24.comment.mock.calls.length
       expect(await reportToCrm(deps, async () => stages)).toBe(0)
       expect(deps.b24.comment.mock.calls.length).toBe(calls)
@@ -305,7 +307,7 @@ describe('синхронизация заявок', () => {
       stageOf[501] = 'C2:INIT'
       applyOnecStatuses([status('confirmed')], deps)
       await reportToCrm(deps, async () => farmer)
-      expect(deps.b24.moveDeal).toHaveBeenLastCalledWith(501, 'C2:NEED')
+      expect(deps.b24.moveDeal).toHaveBeenLastCalledWith(501, 'C2:NEED', { cancelledIn1C: false })
       // Не назад: менеджер уже на «Отгружен», 1С говорит «собран».
       deps.b24.moveDeal.mockClear()
       stageOf[501] = 'C2:SHIP'
@@ -333,7 +335,88 @@ describe('синхронизация заявок', () => {
       expect(deps.b24.comment.mock.calls[0]![1]).toContain('［url=x］1［/url］')
       applyOnecStatuses([status('cancelled')], deps)
       await reportToCrm(deps, async () => stages)
-      expect(deps.b24.moveDeal).toHaveBeenCalledWith(501, 'C9:LOSE')
+      // ТЗ 08.12.2026: отмена из 1С — с причиной «Отменен менеджером в 1С».
+      expect(deps.b24.moveDeal).toHaveBeenCalledWith(501, 'C9:LOSE', { cancelledIn1C: true })
+    })
+
+    it('отмена в 1С, а «Разовый отказ» у портала не провал — стадию двигаем, причину не пишем', async () => {
+      // «Схема 1»: стадия отмены ищется по названию; администратор мог сделать её рабочей.
+      const farm: DealStage[] = [
+        { id: 'C2:ACT', name: 'Проявил активность', sort: 20, semantics: 'process', categoryId: 2 },
+        { id: 'C2:INIT', name: 'Покупка инициирована', sort: 30, semantics: 'process', categoryId: 2 },
+        { id: 'C2:REF', name: 'Разовый отказ', sort: 90, semantics: 'process', categoryId: 2 },
+      ]
+      await confirmed()
+      stageOf[501] = 'C2:INIT'
+      applyOnecStatuses([status('cancelled')], deps)
+      await reportToCrm(deps, async () => farm)
+      expect(deps.b24.moveDeal).toHaveBeenCalledWith(501, 'C2:REF', { cancelledIn1C: false })
+    })
+
+    it('дата платежа из 1С → сделке, только отгруженной; поменялась — перепишем; сбой — повтор', async () => {
+      const id = await confirmed()
+      // Подтверждена, дата уже есть — рано: в сделку только при «В пути» и дальше.
+      applyOnecStatuses([status('confirmed', { paymentDue: '2026-12-20' })], deps)
+      expect(deps.orders.byId(id)!.payment_due).toBe('2026-12-20')
+      expect(await reportPaymentDue(deps)).toBe(0)
+      applyOnecStatuses([status('shipped', { paymentDue: '2026-12-21' })], deps)
+      deps.b24.setPaymentDue.mockRejectedValueOnce(new Error('503'))
+      expect(await reportPaymentDue(deps)).toBe(0)
+      expect(await reportPaymentDue(deps)).toBe(1)
+      expect(deps.b24.setPaymentDue).toHaveBeenLastCalledWith(501, '2026-12-21')
+      expect(await reportPaymentDue(deps)).toBe(0)
+      // Без даты в строке 1С прежняя не стирается; новая — уходит снова.
+      applyOnecStatuses([status('shipped')], deps)
+      expect(deps.orders.byId(id)!.payment_due).toBe('2026-12-21')
+      applyOnecStatuses([status('shipped', { paymentDue: '2026-12-25' })], deps)
+      expect(await reportPaymentDue(deps)).toBe(1)
+      // Поля на портале нет — не отмечаем: появится поле — допишем.
+      applyOnecStatuses([status('shipped', { paymentDue: '2026-12-26' })], deps)
+      deps.b24.setPaymentDue.mockResolvedValueOnce('nofield')
+      expect(await reportPaymentDue(deps)).toBe(0)
+      expect(deps.orders.byId(id)!.payment_due_crm).toBe('2026-12-25')
+      // Сделка уже не наша или удалена — отмечаем и больше не пишем.
+      deps.b24.setPaymentDue.mockResolvedValueOnce('skip')
+      expect(await reportPaymentDue(deps)).toBe(0)
+      expect(deps.orders.byId(id)!.payment_due_crm).toBe('2026-12-26')
+    })
+
+    it('копия сделки роботом: ищем после закрытия заявки, «нет» через час — больше не ищем', async () => {
+      const id = await confirmed()
+      // Открытая заявка — не ищем.
+      await clearRobotCopies(deps, NOW)
+      expect(deps.b24.clearRobotCopy).not.toHaveBeenCalled()
+      applyOnecStatuses([status('cancelled')], deps)
+      const closed = Date.parse(deps.orders.byId(id)!.updated_at)
+      await clearRobotCopies(deps, new Date(closed + 60_000))
+      expect(deps.b24.clearRobotCopy).toHaveBeenLastCalledWith(501)
+      expect(deps.orders.byId(id)!.copy_done).toBe(0)
+      // Сделку ещё не закрыли в портале — тоже ждём, но не дольше часа.
+      deps.b24.clearRobotCopy.mockResolvedValueOnce('open')
+      await clearRobotCopies(deps, new Date(closed + 30 * 60_000))
+      expect(deps.orders.byId(id)!.copy_done).toBe(0)
+      // Сделку в портале закроют позже часа — ждём: копия появится только после закрытия.
+      deps.b24.clearRobotCopy.mockResolvedValueOnce('open')
+      await clearRobotCopies(deps, new Date(closed + 61 * 60_000))
+      expect(deps.orders.byId(id)!.copy_done).toBe(0)
+      // Час прошёл, копии нет — хватит.
+      await clearRobotCopies(deps, new Date(closed + 61 * 60_000))
+      expect(deps.orders.byId(id)!.copy_done).toBe(1)
+      deps.b24.clearRobotCopy.mockClear()
+      await clearRobotCopies(deps, new Date(closed + 62 * 60_000))
+      expect(deps.b24.clearRobotCopy).not.toHaveBeenCalled()
+    })
+
+    it('копия найдена и очищена — заявка отмечена сразу; сбой CRM — повтор', async () => {
+      const id = await confirmed()
+      applyOnecStatuses([status('delivered')], deps)
+      const closed = Date.parse(deps.orders.byId(id)!.updated_at)
+      deps.b24.clearRobotCopy.mockRejectedValueOnce(new Error('503'))
+      expect(await clearRobotCopies(deps, new Date(closed + 60_000))).toBe(0)
+      expect(deps.orders.byId(id)!.copy_done).toBe(0)
+      deps.b24.clearRobotCopy.mockResolvedValueOnce('cleared')
+      expect(await clearRobotCopies(deps, new Date(closed + 120_000))).toBe(1)
+      expect(deps.orders.byId(id)!.copy_done).toBe(1)
     })
   })
 
