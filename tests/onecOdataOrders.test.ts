@@ -391,6 +391,13 @@ describe('статусы по 1С: задание на перевозку и о�
     expect((await run(doc, lines(3)))[0]!.version).toBe(a.version)
   })
 
+  it('версия статуса меняется при изменении только суммы строки', async () => {
+    const lines = (total: number) => ({ Document_ЗаказКлиента_Товары: [{ Ref_Key: G(77), LineNumber: '1', Номенклатура_Key: G(10), Количество: 3, Цена: 12.5, СуммаСНДС: total, Отменено: false }] })
+    const before = (await run(doc, lines(45)))[0]!
+    const after = (await run(doc, lines(46)))[0]!
+    expect(after.row.lines![0]!.total).toBe(46)
+    expect(after.version).not.toBe(before.version)
+  })
   it('закрыт и все строки отменены — cancelled; не все или не закрыт — нет', async () => {
     const lines = (...off: boolean[]) => ({ Document_ЗаказКлиента_Товары: off.map(o => ({ Ref_Key: G(77), Отменено: o })) })
     const closed = { ...doc, Статус: 'Закрыт' }

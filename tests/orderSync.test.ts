@@ -4,6 +4,7 @@ import { migrate } from '../server/db/sqlite'
 import { createClientStore } from '../server/utils/clients'
 import { createOrderStore, resendPauseMs, type OrderDraft } from '../server/utils/orders'
 import { applyOnecStatuses, clearRobotCopies, deliveryDateFor, isForward, reportLineChanges, reportPaymentDue, requestDay, reportToCrm, syncOrders, type OrderSyncDeps } from '../server/utils/orderSync'
+import { runOrderSync } from '../server/utils/orderSyncRun'
 import type { DealStage } from '../server/services/b24Orders'
 import type { OrderStatusRowT } from '../shared/onec/schemas'
 
@@ -266,6 +267,14 @@ describe('синхронизация заявок', () => {
       expect(await reportLineChanges(deps)).toBe(0)
     })
 
+    it('изменение суммы строки 1С обновляет итог даже при прежней цене и количестве', async () => {
+      const id = await confirmed()
+      const line = { itemGuid: g(1), qty: 2, price: 5, total: 12, cancelled: false }
+      applyOnecStatuses([status('new', { lines: [line] })], deps)
+      expect(deps.orders.byId(id)!.onec_total).toBe(12)
+      applyOnecStatuses([status('new', { lines: [{ ...line, total: 13 }] })], deps)
+      expect(deps.orders.byId(id)!.onec_total).toBe(13)
+    })
     it('только вперёд: старый статус не откатывает, закрытые не воскресают', async () => {
       const id = await confirmed()
       applyOnecStatuses([status('shipped')], deps)
@@ -353,6 +362,59 @@ describe('синхронизация заявок', () => {
       expect(deps.b24.moveDeal).toHaveBeenCalledWith(501, 'C2:REF', { cancelledIn1C: false })
     })
 
+    it('дата после доставки записывается в сделку в том же цикле чтения 1С', async () => {
+      const id = await confirmed()
+      applyOnecStatuses([status('delivered')], deps)
+      await reportToCrm(deps, async () => stages)
+      deps.b24.setPaymentDue.mockClear()
+      vi.stubGlobal('onecUnsupportedFlows', () => [])
+      vi.stubGlobal('useOrderStore', () => deps.orders)
+      vi.stubGlobal('useClientStore', () => deps.clients)
+      vi.stubGlobal('useB24Orders', () => deps.b24)
+      vi.stubGlobal('useDb', () => db)
+      vi.stubGlobal('useOnec', () => ({
+        orderStatus: vi.fn(async () => ({
+          items: [status('delivered', { paymentDue: '2027-01-15' })],
+          nextPage: null,
+        })),
+      }))
+      try {
+        const result = await runOrderSync()
+        expect(result.statusRun).toBe('done')
+        expect(deps.b24.setPaymentDue).toHaveBeenCalledWith(501, '2027-01-15')
+        expect(deps.orders.byId(id)!.payment_due_crm).toBe('2027-01-15')
+      }
+      finally {
+        vi.unstubAllGlobals()
+      }
+    })
+    it('дата после доставки повторно отправляется после сбоя Битрикс24', async () => {
+      const id = await confirmed()
+      applyOnecStatuses([status('delivered')], deps)
+      await reportToCrm(deps, async () => stages)
+      deps.b24.setPaymentDue.mockRejectedValueOnce(new Error('503'))
+      vi.stubGlobal('onecUnsupportedFlows', () => [])
+      vi.stubGlobal('useOrderStore', () => deps.orders)
+      vi.stubGlobal('useClientStore', () => deps.clients)
+      vi.stubGlobal('useB24Orders', () => deps.b24)
+      vi.stubGlobal('useDb', () => db)
+      vi.stubGlobal('useOnec', () => ({
+        orderStatus: vi.fn(async () => ({
+          items: [status('delivered', { paymentDue: '2027-01-15' })],
+          nextPage: null,
+        })),
+      }))
+      try {
+        await runOrderSync()
+        expect(deps.orders.byId(id)!.payment_due_crm).toBeNull()
+        await runOrderSync()
+        expect(deps.orders.byId(id)!.payment_due_crm).toBe('2027-01-15')
+        expect(deps.b24.setPaymentDue).toHaveBeenCalledTimes(2)
+      }
+      finally {
+        vi.unstubAllGlobals()
+      }
+    })
     it('дата платежа из 1С → сделке, только отгруженной; поменялась — перепишем; сбой — повтор', async () => {
       const id = await confirmed()
       // Подтверждена, дата уже есть — рано: в сделку только при «В пути» и дальше.

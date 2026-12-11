@@ -1,6 +1,6 @@
 // Запуск синхронизации заявок: один на процесс (расписание и ручной вызов не идут вдвоём).
 import type { OrderRequestT, OrderStatusRowT } from '../../shared/onec/schemas'
-import { applyOnecStatuses, reportToCrm, syncOrders } from './orderSync'
+import { applyOnecStatuses, reportPaymentDue, reportToCrm, syncOrders } from './orderSync'
 import { runFlow, sqliteSyncStore } from './onecSync'
 
 let running: Promise<unknown> | undefined
@@ -32,6 +32,7 @@ export function runOrderSync() {
       },
     }, sqliteSyncStore(useDb()))
     if (run.status === 'failed') console.error(`[sync:orders] statuses: ${run.error}`)
+    if (run.status === 'done') summary.reported += await reportPaymentDue(deps)
     if (applied) summary.reported += await reportToCrm(deps, () => deps.b24.stages())
     return { ...summary, statuses: applied, statusRun: run.status }
   })().finally(() => {
