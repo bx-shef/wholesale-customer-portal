@@ -18,21 +18,39 @@ export function runOrderSync() {
       schedules: () => cachedSchedules(),
       companyTitle: async (id: number) => (await useAccessDirectory().getCompany(id))?.title ?? null,
     }
-    const summary = await syncOrders(deps)
+    const summary = await syncOrders(deps, { deferPaymentDue: onecOrders })
     if (!onecOrders) return { ...summary, statuses: 0, statusRun: 'skipped' as const }
     // Статусы 1С → база (курсор зависит только от записи в базу), затем сразу — в сделки.
     let applied = 0
-    const onec = useOnec()
-    const run = await runFlow<OrderStatusRowT>({
-      name: 'orders',
-      key: r => r.orderGuid.toLowerCase(),
-      load: p => onec.orderStatus(p),
-      consume: async (rows) => {
-        applied = applyOnecStatuses(rows, deps)
-      },
-    }, sqliteSyncStore(useDb()))
+    let run
+    let flowFailed = false
+    let flowError: unknown
+    try {
+      const onec = useOnec()
+      run = await runFlow<OrderStatusRowT>({
+        name: 'orders',
+        key: r => r.orderGuid.toLowerCase(),
+        load: p => onec.orderStatus(p),
+        consume: async (rows) => {
+          applied = applyOnecStatuses(rows, deps)
+        },
+      }, sqliteSyncStore(useDb()))
+    }
+    catch (error) {
+      flowFailed = true
+      flowError = error
+    }
+    // Сохранённые даты передаются и при сбое самого запуска потока.
+    try {
+      summary.reported += await reportPaymentDue(deps)
+    }
+    catch (error) {
+      if (!flowFailed) throw error
+      console.error(`[sync:orders] payment date queue: ${error instanceof Error ? error.name : 'error'}`)
+    }
+    if (flowFailed) throw flowError
+    if (!run) throw new Error('order status run returned no result')
     if (run.status === 'failed') console.error(`[sync:orders] statuses: ${run.error}`)
-    if (run.status === 'done') summary.reported += await reportPaymentDue(deps)
     if (applied) summary.reported += await reportToCrm(deps, () => deps.b24.stages())
     return { ...summary, statuses: applied, statusRun: run.status }
   })().finally(() => {

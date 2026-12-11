@@ -354,6 +354,9 @@ export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
       if (!Object.keys(fields).length) return 'nofield'
       const deal = await getDeal(dealId)
       if (!deal || String(deal.originatorId ?? '') !== DEAL_ORIGINATOR) return 'skip'
+      const field = Object.keys(fields)[0]!
+      // Повтор после потерянного ответа не должен снова изменять сделку и запускать её события.
+      if (typeof deal[field] === 'string' && deal[field].slice(0, 10) === day) return 'written'
       await call('crm.item.update', { entityTypeId: 2, id: dealId, fields })
       return 'written'
     },
