@@ -18,7 +18,8 @@ export function runOrderSync() {
       schedules: () => cachedSchedules(),
       companyTitle: async (id: number) => (await useAccessDirectory().getCompany(id))?.title ?? null,
     }
-    const summary = await syncOrders(deps, { deferPaymentDue: onecOrders })
+    const paymentDueAttempted = new Map<number, string>()
+    const summary = await syncOrders(deps, { paymentDueAttempted })
     if (!onecOrders) return { ...summary, statuses: 0, statusRun: 'skipped' as const }
     // Статусы 1С → база (курсор зависит только от записи в базу), затем сразу — в сделки.
     let applied = 0
@@ -43,7 +44,7 @@ export function runOrderSync() {
     }
     // Сохранённые даты передаются и при сбое самого запуска потока.
     try {
-      summary.reported += await reportPaymentDue(deps)
+      summary.reported += await reportPaymentDue(deps, paymentDueAttempted)
     }
     catch (error) {
       if (!flowFailed) throw error

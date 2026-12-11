@@ -99,7 +99,7 @@ export function errKind(e: unknown): string {
   return `${name}(${why}): ${e.message.replace(/\s+/g, ' ')}`.slice(0, 300)
 }
 
-export async function syncOrders(deps: OrderSyncDeps, options: { deferPaymentDue?: boolean } = {}): Promise<SyncSummary> {
+export async function syncOrders(deps: OrderSyncDeps, options: { paymentDueAttempted?: Map<number, string> } = {}): Promise<SyncSummary> {
   const now = deps.now?.() ?? new Date()
   const iso = now.toISOString()
   const summary: SyncSummary = { resent: 0, ordered: 0, cancelled: 0, reported: 0, failed: 0 }
@@ -203,7 +203,7 @@ export async function syncOrders(deps: OrderSyncDeps, options: { deferPaymentDue
   // 4. Сообщить в сделки то, что ещё не сообщено.
   summary.reported = await reportToCrm(deps, getStages)
   summary.reported += await reportLineChanges(deps)
-  if (!options.deferPaymentDue) summary.reported += await reportPaymentDue(deps)
+  summary.reported += await reportPaymentDue(deps, options.paymentDueAttempted)
   // 5. Копия закрытой сделки роботом клиента — без наших товаров (ТЗ 08.12.2026).
   await clearRobotCopies(deps, now)
   return summary
@@ -293,9 +293,14 @@ export async function reportToCrm(deps: Pick<OrderSyncDeps, 'orders' | 'b24'>, g
  * Дата платежа по остатку → «Дата последнего платежа» сделки (ТЗ 08.12.2026): только сделки из ЛК,
  * только отгруженные и доставленные; поменялась в 1С — перепишем. Робот клиента ставит по ней дело.
  */
-export async function reportPaymentDue(deps: Pick<OrderSyncDeps, 'orders' | 'b24'>): Promise<number> {
+export async function reportPaymentDue(deps: Pick<OrderSyncDeps, 'orders' | 'b24'>, attempted?: Map<number, string>): Promise<number> {
   let n = 0
-  for (const row of deps.orders.paymentDueBehind()) {
+  let count = 0
+  for (const row of deps.orders.paymentDueBehind(50 + (attempted?.size ?? 0))) {
+    if (attempted?.get(row.id) === row.payment_due) continue
+    if (count >= 50) break
+    count++
+    attempted?.set(row.id, row.payment_due!)
     try {
       // Поля нет — повторим, когда администратор его заведёт; сделка не наша или удалена — больше не пишем.
       const res = await deps.b24.setPaymentDue(row.deal_id!, row.payment_due!)

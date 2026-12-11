@@ -60,10 +60,10 @@ describe('запуск обмена заказов', () => {
     expect(mocks.reportPaymentDue.mock.invocationCallOrder[0]).toBeLessThan(mocks.reportToCrm.mock.invocationCallOrder[0]!)
   })
 
-  it('без обмена заказов 1С не откладывает передачу даты', async () => {
+  it('без обмена заказов 1С передаёт очередь только в основном цикле', async () => {
     vi.stubGlobal('onecUnsupportedFlows', () => ['orders'])
     const result = await runOrderSync()
-    expect(mocks.syncOrders).toHaveBeenCalledWith(expect.anything(), { deferPaymentDue: false })
+    expect(mocks.syncOrders).toHaveBeenCalledWith(expect.anything(), { paymentDueAttempted: expect.any(Map) })
     expect(mocks.runFlow).not.toHaveBeenCalled()
     expect(result.statusRun).toBe('skipped')
   })
