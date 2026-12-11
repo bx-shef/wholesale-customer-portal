@@ -82,6 +82,14 @@ describe('запуск обмена заказов', () => {
     log.mockRestore()
   })
 
+  it('журналирует сбой чтения 1С перед ошибкой очереди дат', async () => {
+    mocks.runFlow.mockResolvedValue({ status: 'failed', error: '1C unavailable' })
+    mocks.reportPaymentDue.mockRejectedValue(new Error('queue unavailable'))
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    await expect(runOrderSync()).rejects.toThrow('queue unavailable')
+    expect(log).toHaveBeenCalledWith('[sync:orders] statuses: 1C unavailable')
+    log.mockRestore()
+  })
   it('сообщает об ошибке очереди дат после успешного чтения 1С', async () => {
     mocks.runFlow.mockResolvedValue({ status: 'done' })
     mocks.reportPaymentDue.mockRejectedValue(new Error('queue unavailable'))

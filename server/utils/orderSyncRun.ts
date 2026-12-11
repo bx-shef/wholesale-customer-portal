@@ -35,6 +35,7 @@ export function runOrderSync() {
           applied = applyOnecStatuses(rows, deps)
         },
       }, sqliteSyncStore(useDb()))
+      if (run.status === 'failed') console.error(`[sync:orders] statuses: ${run.error}`)
     }
     catch (error) {
       flowFailed = true
@@ -50,7 +51,6 @@ export function runOrderSync() {
     }
     if (flowFailed) throw flowError
     if (!run) throw new Error('order status run returned no result')
-    if (run.status === 'failed') console.error(`[sync:orders] statuses: ${run.error}`)
     if (applied) summary.reported += await reportToCrm(deps, () => deps.b24.stages())
     return { ...summary, statuses: applied, statusRun: run.status }
   })().finally(() => {
