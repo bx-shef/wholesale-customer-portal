@@ -452,6 +452,22 @@ describe('сделка в CRM', () => {
     expect(broken.calls.at(-1)!.params).toEqual({ entityTypeId: 2, id: 40, fields: { stageId: 'C2:REF' } })
   })
 
+  it('повтор даты после потерянного ответа не изменяет сделку повторно', async () => {
+    const f = fake([], [], { items: { 40: { originatorId: DEAL_ORIGINATOR } } })
+    let loseResponse = true
+    const call = async (method: string, params: Record<string, unknown>) => {
+      const result = await f.call(method, params)
+      if (method === 'crm.item.update' && loseResponse) {
+        loseResponse = false
+        throw new Error('response lost')
+      }
+      return result
+    }
+    const b = createB24Orders(call)
+    await expect(b.setPaymentDue(40, '2026-12-21')).rejects.toThrow('response lost')
+    expect(await b.setPaymentDue(40, '2026-12-21')).toBe('written')
+    expect(f.calls.filter(c => c.method === 'crm.item.update')).toHaveLength(1)
+  })
   describe('копия закрытой сделки роботом клиента', () => {
     const rows = [{ PRODUCT_NAME: 'Клипса', QUANTITY: 18, PRICE: 5.616 }]
     // Как сделка 68517 и её копия 68521 на портале клиента 08.12.2026: закрыта 13:37:02, копия 13:37:04.

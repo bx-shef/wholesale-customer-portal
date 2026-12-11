@@ -453,7 +453,7 @@ export async function readOrderStatuses(client: ODataClient, now: Date): Promise
     if (due.has(k)) row.paymentDue = due.get(k)!
     const own = lines?.get(k)
     if (own?.length) row.lines = orderLinesOf(own)
-    const linesKey = row.lines ? createHash('sha1').update(row.lines.map(l => `${l.itemGuid}:${l.qty}:${l.price}:${l.cancelled ? 1 : 0}`).join('|')).digest('hex').slice(0, 12) : ''
+    const linesKey = row.lines ? createHash('sha1').update(row.lines.map(l => `${l.itemGuid}:${l.qty}:${l.price}:${l.total}:${l.cancelled ? 1 : 0}`).join('|')).digest('hex').slice(0, 12) : ''
     // Без DataVersion — пустая версия: такой заказ считается изменённым на каждом прогоне.
     // Подтверждение доставки и задание (статус, дата) — в версии через статус и дату отгрузки:
     // меняются по другим документам, а не по заказу.

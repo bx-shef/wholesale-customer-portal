@@ -346,7 +346,7 @@ export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
     },
 
     /**
-     * Дата платежа по остатку в сделку без смены стадии. `written` — записали; `skip` — сделки нет
+     * Дата платежа по остатку в сделку без смены стадии. `written` — дата записана или уже совпадала; `skip` — сделки нет
      * или она уже не наша (метку источника сменили): больше не пишем; `nofield` — поля на портале нет.
      */
     async setPaymentDue(dealId: number, day: string): Promise<'written' | 'skip' | 'nofield'> {
@@ -354,6 +354,9 @@ export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
       if (!Object.keys(fields).length) return 'nofield'
       const deal = await getDeal(dealId)
       if (!deal || String(deal.originatorId ?? '') !== DEAL_ORIGINATOR) return 'skip'
+      const field = Object.keys(fields)[0]!
+      // Повтор после потерянного ответа не должен снова изменять сделку и запускать её события.
+      if (typeof deal[field] === 'string' && deal[field].slice(0, 10) === day) return 'written'
       await call('crm.item.update', { entityTypeId: 2, id: dealId, fields })
       return 'written'
     },

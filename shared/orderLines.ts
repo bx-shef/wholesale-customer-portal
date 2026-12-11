@@ -81,9 +81,9 @@ export function hasLineChanges(lines: ShownLine[]): boolean {
   return lines.some(l => l.change !== 'same')
 }
 
-/** Отпечаток строк 1С: меняется только при изменении состава, количества, цены или отмены. */
+/** Отпечаток строк 1С: меняется только при изменении состава, количества, цены, суммы или отмены. */
 export function onecLinesKey(lines: OnecLine[]): string {
-  return [...lines].map(l => `${l.guid.toLowerCase()}:${l.qty}:${l.price}:${l.cancelled ? 1 : 0}`).sort().join('|')
+  return [...lines].map(l => `${l.guid.toLowerCase()}:${l.qty}:${l.price}:${l.total}:${l.cancelled ? 1 : 0}`).sort().join('|')
 }
 
 const fmt = (n: number) => String(n).replace('.', ',')

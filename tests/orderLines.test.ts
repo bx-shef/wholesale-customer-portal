@@ -55,6 +55,7 @@ describe('onecLinesKey', () => {
   it('не зависит от порядка строк и меняется от отмены', () => {
     const a = [line(G(1), 1, 1, 1), line(G(2), 2, 2, 2)]
     expect(onecLinesKey(a)).toBe(onecLinesKey([...a].reverse()))
+    expect(onecLinesKey(a)).not.toBe(onecLinesKey([line(G(1), 1, 1, 1.2), line(G(2), 2, 2, 2)]))
     expect(onecLinesKey(a)).not.toBe(onecLinesKey([line(G(1), 1, 1, 1, true), line(G(2), 2, 2, 2)]))
   })
 })

@@ -99,7 +99,7 @@ export function errKind(e: unknown): string {
   return `${name}(${why}): ${e.message.replace(/\s+/g, ' ')}`.slice(0, 300)
 }
 
-export async function syncOrders(deps: OrderSyncDeps): Promise<SyncSummary> {
+export async function syncOrders(deps: OrderSyncDeps, options: { deferPaymentDue?: boolean } = {}): Promise<SyncSummary> {
   const now = deps.now?.() ?? new Date()
   const iso = now.toISOString()
   const summary: SyncSummary = { resent: 0, ordered: 0, cancelled: 0, reported: 0, failed: 0 }
@@ -203,7 +203,7 @@ export async function syncOrders(deps: OrderSyncDeps): Promise<SyncSummary> {
   // 4. Сообщить в сделки то, что ещё не сообщено.
   summary.reported = await reportToCrm(deps, getStages)
   summary.reported += await reportLineChanges(deps)
-  summary.reported += await reportPaymentDue(deps)
+  if (!options.deferPaymentDue) summary.reported += await reportPaymentDue(deps)
   // 5. Копия закрытой сделки роботом клиента — без наших товаров (ТЗ 08.12.2026).
   await clearRobotCopies(deps, now)
   return summary
