@@ -17,7 +17,8 @@ export default defineEventHandler(async (event) => {
     // Состав из 1С после правок менеджера (2797): строки заявки с отметками и добавленные; названия
     // добавленных — из каталога. 1С ещё не прислала — показываем заявку как есть.
     const lines = onecLines ? mergeOrderLines(o.items, onecLines, (g) => { const it = ctx.store.item(g); return it ? { name: it.name, sku: it.sku, unit: it.unit } : undefined }) : null
-    const changed = lines ? hasLineChanges(lines) : false
+    const totalChanged = onecTotal !== null && Math.round(onecTotal * 100) !== Math.round(o.total * 100)
+    const changed = !!lines && (hasLineChanges(lines) || totalChanged)
     const trip = tripGuid ? delivery.trip(tripGuid) : null
     // Заказ уже собран и в закрытом рейсе — отсечка приёма заявок не важна: ближайший день графика, включая сегодня.
     const days = schedules?.map(s => ({ ...s, cutoffDaysBefore: 0, cutoffMinutes: 1439 }))

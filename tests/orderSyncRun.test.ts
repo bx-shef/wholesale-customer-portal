@@ -51,14 +51,14 @@ describe('запуск обмена заказов', () => {
     expect(mocks.applyOnecStatuses.mock.invocationCallOrder[0]).toBeLessThan(mocks.reportPaymentDue.mock.invocationCallOrder[0]!)
   })
 
-  it('после чтения статусов сначала передаёт дату, затем сообщает о смене статуса', async () => {
+  it('после чтения статусов сначала сообщает стадию с датой, затем обрабатывает очередь дат', async () => {
     mocks.applyOnecStatuses.mockReturnValue(1)
     mocks.runFlow.mockImplementation(async (flow) => {
       await flow.consume([])
       return { status: 'done' }
     })
     await runOrderSync()
-    expect(mocks.reportPaymentDue.mock.invocationCallOrder[0]).toBeLessThan(mocks.reportToCrm.mock.invocationCallOrder[0]!)
+    expect(mocks.reportToCrm.mock.invocationCallOrder[0]).toBeLessThan(mocks.reportPaymentDue.mock.invocationCallOrder[0]!)
   })
 
   it('без обмена заказов 1С не откладывает передачу даты', async () => {

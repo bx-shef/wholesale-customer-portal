@@ -404,7 +404,7 @@ describe('статусы по 1С: задание на перевозку и о�
     const old = onec({ existing: [{ ...doc, Статус: 'Закрыт', Date: '2026-09-15T00:00:00' }], extra: { ...lines, ...chain({ Статус: 'Закрыто' }) } })
     const r = await readOrderStatuses(old.client, new Date('2026-10-21T09:00:00Z'))
     expect(r[0]!.row.status).toBe('shipped')
-    expect(old.calls.filter(c => c.url.includes('РасходныйОрдер') || c.url.includes('_Товары'))).toHaveLength(0)
+    expect(old.calls.filter(c => c.url.includes('РасходныйОрдер') || c.url.includes('Document_ЗаказКлиента_Товары'))).toHaveLength(0)
     const fresh = onec({ existing: [{ ...doc, Статус: 'Закрыт', Date: '2026-10-01T00:00:00' }], extra: { ...lines } })
     expect((await readOrderStatuses(fresh.client, new Date('2026-10-21T09:00:00Z')))[0]!.row.status).toBe('cancelled')
   })

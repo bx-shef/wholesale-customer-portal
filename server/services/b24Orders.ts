@@ -342,7 +342,13 @@ export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
 
     /** Стадия сделки и, по случаю, причина отказа «из 1С» и дата платежа — одной записью. */
     async moveDeal(dealId: number, stageId: string, extras: DealExtras = {}): Promise<void> {
-      await call('crm.item.update', { entityTypeId: 2, id: dealId, fields: { stageId, ...(await extraFields(extras)) } })
+      if (extras.paymentDue) {
+        const deal = await getDeal(dealId)
+        if (!deal || deal.originatorId !== DEAL_ORIGINATOR) return
+      }
+      const fields = await extraFields(extras)
+      if (extras.paymentDue && !Object.values(fields).includes(extras.paymentDue)) throw new Error('Payment date field unavailable')
+      await call('crm.item.update', { entityTypeId: 2, id: dealId, fields: { stageId, ...fields } })
     },
 
     /**

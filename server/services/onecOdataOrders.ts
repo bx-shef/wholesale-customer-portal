@@ -396,7 +396,8 @@ export async function readOrderStatuses(client: ODataClient, now: Date): Promise
   // Закрытые документом больше `CLOSED_SKIP_DAYS` дней назад — без заданий и строк «Отменено»:
   // статус уже не меняется, а цепочка на 90 днях заказов — лишняя нагрузка на 1С.
   const cutoff = new Date(now.getTime() - CLOSED_SKIP_DAYS * 86_400_000).toISOString().slice(0, 10)
-  const settled = (d: OrderDocRow) => (d.Статус ?? '').trim() === 'Закрыт' && !!d.Date && d.Date.slice(0, 10) < cutoff
+  const cashTagged = (d: OrderDocRow) => /(?:^|\s)#касса(?=\s|$)/iu.test(d.Комментарий ?? '')
+  const settled = (d: OrderDocRow) => !cashTagged(d) && (d.Статус ?? '').trim() === 'Закрыт' && !!d.Date && d.Date.slice(0, 10) < cutoff
   const live = docs.filter(d => !d.DeletionMark && d.Posted && !settled(d))
   const keyOf = (d: OrderDocRow) => d.Ref_Key.toLowerCase()
   let cancelled = new Set<string>()
@@ -440,7 +441,7 @@ export async function readOrderStatuses(client: ODataClient, now: Date): Promise
   for (const d of live) {
     const key = keyOf(d)
     const own = lines?.get(key)
-    if ((d.Статус ?? '').trim() !== 'Закрыт' || !/(?:^|\s)#касса(?=\s|$)/iu.test(d.Комментарий ?? '') || !own?.length) continue
+    if ((d.Статус ?? '').trim() !== 'Закрыт' || !cashTagged(d) || !own?.length) continue
     if (own.some(soldByReceipt) && own.every(item => item.Отменено === true)) {
       cashReceipts.add(key)
     }
@@ -448,7 +449,8 @@ export async function readOrderStatuses(client: ODataClient, now: Date): Promise
   // Дата платежа по остатку — только отгруженным и доставленным (ТЗ: «при переходе на Отгружен»):
   // у реализации её считает 1С при проведении. Сбой — без даты, статусы идут.
   let due = new Map<string, string | null>()
-  const shippedKeys = live.filter((d) => {
+  const shippedKeys = docs.filter((d) => {
+    if (d.DeletionMark || !d.Posted) return false
     if (cashReceipts.has(keyOf(d)) || cancelled.has(keyOf(d))) return false
     const st = orderStatusOf(d, states?.get(keyOf(d)), { trip: shipping.trips.get(keyOf(d)) })
     return st === 'shipped' || st === 'delivered'
@@ -614,7 +616,7 @@ export async function readPaymentDue(client: ODataClient, orders: string[]): Pro
       && /Сегмент пути (ЗаказКлиента|ЗаказКлиента_Type|Document_РеализацияТоваровУслуг_Товары) не найден/i.test(error.message)
     if (!missing) throw error
     console.warn('[orders:odata] payment date: header fallback unavailable in this publication')
-    for (const order of orders) uncertain.add(order.toLowerCase())
+    for (const order of orders) if (!out.has(order.toLowerCase())) uncertain.add(order.toLowerCase())
     for (const order of uncertain) out.set(order, null)
   }
 
