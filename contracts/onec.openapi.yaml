@@ -1443,6 +1443,8 @@ components:
               cancelled:
                 default: false
                 type: boolean
+              soldByCashReceipt:
+                type: boolean
               lineNumber:
                 type: string
                 minLength: 1
@@ -1545,6 +1547,8 @@ components:
                       type: number
                     cancelled:
                       default: false
+                      type: boolean
+                    soldByCashReceipt:
                       type: boolean
                     lineNumber:
                       type: string
