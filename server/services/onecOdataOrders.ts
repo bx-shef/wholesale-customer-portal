@@ -184,6 +184,7 @@ export function orderBody(o: z.infer<typeof OrderRequest>, refs: OrderRefs, now:
 }
 
 export interface OrderDocRow {
+  Комментарий?: string
   Ref_Key: string
   Number?: string
   Date?: string
@@ -376,7 +377,7 @@ export async function createOdataOrder(client: ODataClient, input: z.input<typeo
 export async function readOrderStatuses(client: ODataClient, now: Date): Promise<Array<{ row: OrderStatusRowT, version: string }>> {
   const since = new Date(now.getTime() - ORDER_STATUS_DAYS * 86_400_000 + 3 * 3_600_000).toISOString().slice(0, 19)
   const docs = await listAll<OrderDocRow>(client, ORDER_SET, {
-    $select: 'Ref_Key,Number,Date,DataVersion,DeletionMark,Posted,Статус,НомерПоДаннымКлиента,ДатаОтгрузки',
+    $select: 'Ref_Key,Number,Date,DataVersion,DeletionMark,Posted,Статус,НомерПоДаннымКлиента,ДатаОтгрузки,Комментарий',
     $filter: `Date ge datetime'${since}' and startswith(НомерПоДаннымКлиента, '${ORDER_MARK}')`,
   })
   // Состояния заказов — один раз на прогон и только там, где они что-то меняют: проведённый,
@@ -431,11 +432,21 @@ export async function readOrderStatuses(client: ODataClient, now: Date): Promise
   catch (e) {
     console.warn(`[orders:odata] order lines unavailable, composition unchanged: ${(e as Error).name}`)
   }
+  // У закрытого заказа ALGENA все проданные по ККМ строки помечены отменёнными.
+  const cashReceipts = new Set<string>()
+  for (const d of live) {
+    const key = keyOf(d)
+    const own = lines?.get(key)
+    if ((d.Статус ?? '').trim() !== 'Закрыт' || !/(?:^|\s)#касса(?=\s|$)/iu.test(d.Комментарий ?? '') || !own?.length) continue
+    if (own.every(item => item.Отменено === true && ref(item.ПричинаОтмены_Key) === '28da17d6-90fb-11ea-9528-00155d008d00')) {
+      cashReceipts.add(key)
+    }
+  }
   // Дата платежа по остатку — только отгруженным и доставленным (ТЗ: «при переходе на Отгружен»):
   // у реализации её считает 1С при проведении. Сбой — без даты, статусы идут.
   let due = new Map<string, string | null>()
   const shippedKeys = live.filter((d) => {
-    if (cancelled.has(keyOf(d))) return false
+    if (cashReceipts.has(keyOf(d)) || cancelled.has(keyOf(d))) return false
     const st = orderStatusOf(d, states?.get(keyOf(d)), { trip: shipping.trips.get(keyOf(d)) })
     return st === 'shipped' || st === 'delivered'
   }).map(keyOf)
@@ -451,6 +462,10 @@ export async function readOrderStatuses(client: ODataClient, now: Date): Promise
     const k = keyOf(d)
     const row = orderStatusRow(d, `2000-01-01T00:00:00${ONEC_TZ}`, states?.get(k), { allLinesCancelled: cancelled.has(k), trip: shipping.trips.get(k) })
     if (!row) return []
+    if (cashReceipts.has(k)) {
+      row.status = 'delivered'
+      row.paymentDueUncertain = true
+    }
     row.deliveryConfirmed = shipping.confirmed.has(row.orderGuid)
     if (due.has(k)) {
       const day = due.get(k)
@@ -459,7 +474,7 @@ export async function readOrderStatuses(client: ODataClient, now: Date): Promise
     }
     else if (shipped.has(k)) row.paymentDueUncertain = true
     const own = lines?.get(k)
-    if (own?.length) row.lines = orderLinesOf(own)
+    if (own?.length) row.lines = orderLinesOf(cashReceipts.has(k) ? own.map(item => ({ ...item, Отменено: false })) : own)
     const linesKey = row.lines ? createHash('sha1').update(row.lines.map(l => `${l.itemGuid}:${l.qty}:${l.price}:${l.total}:${l.cancelled ? 1 : 0}:${l.lineNumber ?? ''}:${l.netTotal ?? ''}:${l.vatAmount ?? ''}:${l.vatRate ?? ''}`).join('|')).digest('hex').slice(0, 12) : ''
     // Без DataVersion — пустая версия: такой заказ считается изменённым на каждом прогоне.
     // Подтверждение доставки и задание (статус, дата) — в версии через статус и дату отгрузки:
@@ -640,6 +655,7 @@ export interface OrderLineRow {
   СуммаСНДС?: number
   СтавкаНДС_Key?: string
   vatRate?: number
+  ПричинаОтмены_Key?: string
   Отменено?: boolean
 }
 
@@ -647,7 +663,7 @@ export interface OrderLineRow {
 export async function readOrderLines(client: ODataClient, orders: string[]): Promise<Map<string, OrderLineRow[]>> {
   const out = new Map<string, OrderLineRow[]>()
   const basic = 'Ref_Key,LineNumber,Номенклатура_Key,Количество,Цена,СуммаСНДС,Отменено'
-  const detailed = `${basic},Сумма,СуммаНДС,СтавкаНДС_Key`
+  const detailed = `${basic},Сумма,СуммаНДС,СтавкаНДС_Key,ПричинаОтмены_Key`
   let extended = true
   for (const $filter of orFilters(orders.map(g => `Ref_Key eq guid'${assertGuid(g)}'`))) {
     let rows: OrderLineRow[]
@@ -656,7 +672,7 @@ export async function readOrderLines(client: ODataClient, orders: string[]): Pro
     }
     catch (error) {
       const missing = extended && error instanceof OnecError && error.kind === 'http' && error.status === 400
-        && /Сегмент пути (Сумма|СуммаНДС|СтавкаНДС_Key) не найден/i.test(error.message)
+        && /Сегмент пути (Сумма|СуммаНДС|СтавкаНДС_Key|ПричинаОтмены_Key) не найден/i.test(error.message)
       if (!missing) throw error
       // Старые публикации продолжают отдавать состав без полей для обновления суммы сделки.
       extended = false
