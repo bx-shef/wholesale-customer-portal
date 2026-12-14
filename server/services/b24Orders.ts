@@ -346,7 +346,9 @@ export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
         const deal = await getDeal(dealId)
         if (!deal || deal.originatorId !== DEAL_ORIGINATOR) return
       }
-      await call('crm.item.update', { entityTypeId: 2, id: dealId, fields: { stageId, ...(await extraFields(extras)) } })
+      const fields = await extraFields(extras)
+      if (extras.paymentDue && !Object.values(fields).includes(extras.paymentDue)) throw new Error('Payment date field unavailable')
+      await call('crm.item.update', { entityTypeId: 2, id: dealId, fields: { stageId, ...fields } })
     },
 
     /**
