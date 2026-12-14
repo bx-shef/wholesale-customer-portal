@@ -26,7 +26,7 @@ interface Order {
   trip: { plannedStart: string, status: 'forming' | 'loading' | 'sent' | 'closed' } | null
   items: { guid: string, name: string, sku: string, qty: number, unit: string, price: number, vatRate: number }[]
   /** Состав после правок менеджера в 1С (2797); `null` — без изменений, показываем заявку. */
-  lines: { guid: string, name: string, sku: string, unit: string, qty: number, price: number, total: number, change: 'same' | 'qty' | 'price' | 'qty_price' | 'added' | 'removed', wasQty: number | null, wasPrice: number | null }[] | null
+  lines: { guid: string, name: string, sku: string, unit: string, qty: number, price: number, total: number, change: 'same' | 'qty' | 'price' | 'qty_price' | 'added' | 'removed', reservedQty?: number, wasQty: number | null, wasPrice: number | null }[] | null
 }
 /** Позиций в заказе: после правок менеджера — без снятых. */
 const positions = (o: Order) => (o.lines ? o.lines.filter(l => l.change !== 'removed').length : o.items.length)
@@ -163,6 +163,9 @@ const date = (iso: string) => new Date(iso).toLocaleDateString('ru-RU', { timeZo
                     <td class="py-1 pl-4 text-right whitespace-nowrap">
                       <span v-if="l.wasQty !== null && l.change !== 'removed'" class="text-xs line-through text-(--ui-color-design-plain-na-content-secondary)">{{ l.wasQty }}</span>
                       {{ l.change === 'removed' ? l.wasQty : l.qty }} {{ l.unit }}
+                      <div v-if="o.status === 'new' && l.change !== 'removed' && l.reservedQty !== undefined" class="text-xs">
+                        В резерве: {{ l.reservedQty }} из {{ l.qty }}
+                      </div>
                     </td>
                     <td class="py-1 pl-4 text-right whitespace-nowrap">
                       {{ l.change === 'removed' ? '—' : formatMoney(l.total, o.currency) }}

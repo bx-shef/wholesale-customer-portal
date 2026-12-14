@@ -1446,6 +1446,9 @@ components:
               lineNumber:
                 type: string
                 minLength: 1
+              reservedQty:
+                type: number
+                minimum: 0
               netTotal:
                 type: number
               vatAmount:
@@ -1546,6 +1549,9 @@ components:
                     lineNumber:
                       type: string
                       minLength: 1
+                    reservedQty:
+                      type: number
+                      minimum: 0
                     netTotal:
                       type: number
                     vatAmount:

@@ -181,6 +181,7 @@ export const OrderStatusRow = z.object({
     total: Money,
     cancelled: z.boolean().default(false),
     lineNumber: z.string().min(1).optional(),
+    reservedQty: z.number().nonnegative().optional(),
     netTotal: Money.optional(),
     vatAmount: Money.optional(),
     vatRate: z.number().nonnegative().max(100).optional(),
