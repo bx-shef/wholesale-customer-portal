@@ -37,7 +37,7 @@ export function reserveQuantities(lines: ReserveOrderLine[], records: ReserveRec
 
   return lines.map((line) => {
     const key = positionKey(line)
-    if (line.cancelled || occurrences.get(key) !== 1) return undefined
+    if (line.cancelled || !Number.isFinite(line.quantity) || line.quantity <= 0 || occurrences.get(key) !== 1) return undefined
     const matching = byPosition.get(key) ?? []
     if (matching.some(r => !Number.isFinite(r.reserved) || r.reserved < 0)) return undefined
     const positive = matching.filter(r => r.reserved > 0)

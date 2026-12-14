@@ -20,6 +20,7 @@ describe('резерв позиции заказа из регистра 1С', (
 
   it('не выдаёт неизвестный резерв за нулевой и исключает неподтверждённые записи', () => {
     expect(reserveQuantities([orderLine], [])).toEqual([undefined])
+    expect(reserveQuantities([{ ...orderLine, quantity: Number.NaN }], [record])).toEqual([undefined])
     expect(reserveQuantities([orderLine], [record, record])).toEqual([undefined])
     expect(reserveQuantities([orderLine], [{ ...record, reserved: 347 }])).toEqual([undefined])
     expect(reserveQuantities([orderLine], [{ ...record, recordType: 2 }])).toEqual([undefined])

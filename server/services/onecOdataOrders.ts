@@ -658,6 +658,7 @@ async function applyOrderReserves(client: ODataClient, lines: Map<string, OrderL
     }, 'ЗаказНаОтгрузку,Номенклатура_Key,Характеристика_Key,Склад,Назначение_Key,Состояние,ЗаказНаПоступление,ДатаПоступления,ЖелаемаяДатаОтгрузки,ТипЗаписиРаспределенияЗапасов')
     for (const row of rows) {
       if (row.ЗаказНаОтгрузку_Type !== 'StandardODATA.Document_ЗаказКлиента') continue
+      if (typeof row.ЗаказНаОтгрузку !== 'string' || typeof row.Номенклатура_Key !== 'string' || typeof row.Характеристика_Key !== 'string') continue
       const key = row.ЗаказНаОтгрузку.toLowerCase()
       const own = byOrder.get(key) ?? []
       own.push(row)
@@ -666,7 +667,7 @@ async function applyOrderReserves(client: ODataClient, lines: Map<string, OrderL
   }
   for (const [order, records] of byOrder) {
     const own = lines.get(order)
-    if (!own?.length || own.some(r => !r.Номенклатура_Key || r.Характеристика_Key === undefined)) continue
+    if (!own?.length || own.some(r => typeof r.Номенклатура_Key !== 'string' || typeof r.Характеристика_Key !== 'string')) continue
     const quantities = reserveQuantities(own.map(r => ({
       itemGuid: r.Номенклатура_Key!,
       characteristicGuid: r.Характеристика_Key!,
