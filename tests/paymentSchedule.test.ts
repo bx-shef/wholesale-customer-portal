@@ -66,7 +66,7 @@ describe('дата платежа по остатку из 1С', () => {
       return Response.json({ value: [{ Ref_Key: G(90), Posted: true, DeletionMark: false }] })
     }
     const client = new ODataClient({ baseUrl: 'https://x/b/odata/standard.odata', auth: { kind: 'bearer', token: 't' }, fetch })
-    expect(await readPaymentDue(client, [G(1)])).toEqual(new Map([[G(1), null]]))
+    expect(await readPaymentDue(client, [G(1)])).toEqual(new Map([[G(1), '2027-01-15']]))
   })
 
   it('не подменяет результат при сетевой ошибке чтения шапки', async () => {

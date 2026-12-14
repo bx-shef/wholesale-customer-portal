@@ -15,6 +15,7 @@ describe('резерв позиции заказа из регистра 1С', (
 
   it('не распределяет общий резерв между одинаковыми строками и не показывает отменённую строку', () => {
     expect(reserveQuantities([orderLine, orderLine], [record])).toEqual([undefined, undefined])
+    expect(reserveQuantities([{ ...orderLine, cancelled: true }, orderLine], [record])).toEqual([undefined, undefined])
     expect(reserveQuantities([{ ...orderLine, cancelled: true }], [record])).toEqual([undefined])
   })
 

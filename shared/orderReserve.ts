@@ -22,7 +22,6 @@ function positionKey(position: StockPosition): string {
 export function reserveQuantities(lines: ReserveOrderLine[], records: ReserveRecord[]): Array<number | undefined> {
   const occurrences = new Map<string, number>()
   for (const line of lines) {
-    if (line.cancelled) continue
     const key = positionKey(line)
     occurrences.set(key, (occurrences.get(key) ?? 0) + 1)
   }

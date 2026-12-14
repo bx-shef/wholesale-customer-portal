@@ -34,8 +34,8 @@ export function runOrderSync() {
     if (run.status === 'failed') console.error(`[sync:orders] statuses: ${run.error}`)
     if (run.status === 'done') {
       // После отказа 1С ранее сохранённая дата может быть устаревшей.
-      summary.reported += await reportPaymentDue(deps)
       summary.reported += await reportToCrm(deps, () => deps.b24.stages())
+      summary.reported += await reportPaymentDue(deps)
     }
     return { ...summary, statuses: applied, statusRun: run.status }
   })().finally(() => {
