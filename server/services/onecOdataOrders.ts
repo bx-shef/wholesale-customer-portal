@@ -13,6 +13,7 @@
  * не проверены на тестовой базе — проверить стендом до включения `ONEC_ODATA_ORDERS`.
  */
 import { createHash } from 'node:crypto'
+import { reserveQuantities } from '../../shared/orderReserve'
 import { OrderCreated, OrderRequest, type OrderStatusRowT, type OrderStatusT } from '../../shared/onec/schemas'
 import type { z } from 'zod'
 import { OnecError } from './onec'
@@ -433,6 +434,16 @@ export async function readOrderStatuses(client: ODataClient, now: Date): Promise
   catch (e) {
     console.warn(`[orders:odata] order lines unavailable, composition unchanged: ${(e as Error).name}`)
   }
+  if (lines) {
+    const reserveKeys = live.filter(d => !cancelled.has(keyOf(d)) && orderStatusOf(d, states?.get(keyOf(d)), { trip: shipping.trips.get(keyOf(d)) }) === 'new').map(keyOf)
+    try {
+      await applyOrderReserves(client, lines, reserveKeys)
+    }
+    catch (e) {
+      console.warn(`[orders:odata] order reserves unavailable: ${(e as Error).name}`)
+    }
+  }
+
   // В ALGENA выданные по чеку строки помечаются отменёнными с этой причиной.
   // Другие отменённые строки в том же заказе не считаем проданными.
   const soldByReceipt = (item: OrderLineRow) => item.Отменено === true
@@ -480,7 +491,7 @@ export async function readOrderStatuses(client: ODataClient, now: Date): Promise
     else if (shipped.has(k)) row.paymentDueUncertain = true
     const own = lines?.get(k)
     if (own?.length) row.lines = orderLinesOf(cashReceipts.has(k) ? own.map(item => soldByReceipt(item) ? { ...item, Отменено: false, soldByCashReceipt: true } : item) : own)
-    const linesKey = row.lines ? createHash('sha1').update(row.lines.map(l => `${l.itemGuid}:${l.qty}:${l.price}:${l.total}:${l.cancelled ? 1 : 0}:${l.lineNumber ?? ''}:${l.netTotal ?? ''}:${l.vatAmount ?? ''}:${l.vatRate ?? ''}:${l.soldByCashReceipt ? 1 : 0}`).join('|')).digest('hex').slice(0, 12) : ''
+    const linesKey = row.lines ? createHash('sha1').update(row.lines.map(l => `${l.itemGuid}:${l.qty}:${l.price}:${l.total}:${l.cancelled ? 1 : 0}:${l.lineNumber ?? ''}:${l.netTotal ?? ''}:${l.vatAmount ?? ''}:${l.vatRate ?? ''}:${l.reservedQty ?? ''}:${l.soldByCashReceipt ? 1 : 0}`).join('|')).digest('hex').slice(0, 12) : ''
     // Без DataVersion — пустая версия: такой заказ считается изменённым на каждом прогоне.
     // Подтверждение доставки и задание (статус, дата) — в версии через статус и дату отгрузки:
     // меняются по другим документам, а не по заказу.
@@ -649,10 +660,56 @@ export async function readAllLinesCancelled(client: ODataClient, orders: string[
   return new Set([...lines].filter(([, c]) => c.off === c.all).map(([k]) => k))
 }
 
+async function applyOrderReserves(client: ODataClient, lines: Map<string, OrderLineRow[]>, orders: string[]): Promise<void> {
+  interface StockRow {
+    ЗаказНаОтгрузку: string
+    ЗаказНаОтгрузку_Type: string
+    Номенклатура_Key: string
+    Характеристика_Key: string
+    Состояние: string
+    ТипЗаписиРаспределенияЗапасов: number
+    Зарезервировано: number
+  }
+  const byOrder = new Map<string, StockRow[]>()
+  for (const $filter of orFilters(orders.map(g => `ЗаказНаОтгрузку eq ${orderRef(g)}`))) {
+    const rows = await listAll<StockRow>(client, 'InformationRegister_РаспределениеЗапасов', {
+      $filter,
+      $select: 'ЗаказНаОтгрузку,ЗаказНаОтгрузку_Type,Номенклатура_Key,Характеристика_Key,Состояние,ТипЗаписиРаспределенияЗапасов,Зарезервировано',
+    }, 'ЗаказНаОтгрузку,Номенклатура_Key,Характеристика_Key,Склад,Назначение_Key,Состояние,ЗаказНаПоступление,ДатаПоступления,ЖелаемаяДатаОтгрузки,ТипЗаписиРаспределенияЗапасов')
+    for (const row of rows) {
+      if (row.ЗаказНаОтгрузку_Type !== 'StandardODATA.Document_ЗаказКлиента') continue
+      if (typeof row.ЗаказНаОтгрузку !== 'string' || typeof row.Номенклатура_Key !== 'string' || typeof row.Характеристика_Key !== 'string') continue
+      const key = row.ЗаказНаОтгрузку.toLowerCase()
+      const own = byOrder.get(key) ?? []
+      own.push(row)
+      byOrder.set(key, own)
+    }
+  }
+  for (const [order, records] of byOrder) {
+    const own = lines.get(order)
+    if (!own?.length || own.some(r => typeof r.Номенклатура_Key !== 'string' || typeof r.Характеристика_Key !== 'string')) continue
+    const quantities = reserveQuantities(own.map(r => ({
+      itemGuid: r.Номенклатура_Key!,
+      characteristicGuid: r.Характеристика_Key!,
+      quantity: Number(r.Количество),
+      cancelled: r.Отменено === true,
+    })), records.map(r => ({
+      itemGuid: r.Номенклатура_Key,
+      characteristicGuid: r.Характеристика_Key,
+      state: r.Состояние,
+      recordType: r.ТипЗаписиРаспределенияЗапасов,
+      reserved: r.Зарезервировано,
+    })))
+    own.forEach((r, index) => { r.reservedQty = quantities[index] })
+  }
+}
+
 export interface OrderLineRow {
   Ref_Key: string
   LineNumber?: string | number
   Номенклатура_Key?: string
+  Характеристика_Key?: string
+  reservedQty?: number
   Количество?: number
   Цена?: number
   Сумма?: number
@@ -669,7 +726,7 @@ export interface OrderLineRow {
 export async function readOrderLines(client: ODataClient, orders: string[]): Promise<Map<string, OrderLineRow[]>> {
   const out = new Map<string, OrderLineRow[]>()
   const basic = 'Ref_Key,LineNumber,Номенклатура_Key,Количество,Цена,СуммаСНДС,Отменено'
-  const detailed = `${basic},Сумма,СуммаНДС,СтавкаНДС_Key,ПричинаОтмены_Key`
+  const detailed = `${basic},Сумма,СуммаНДС,СтавкаНДС_Key,ПричинаОтмены_Key,Характеристика_Key`
   let extended = true
   for (const $filter of orFilters(orders.map(g => `Ref_Key eq guid'${assertGuid(g)}'`))) {
     let rows: OrderLineRow[]
@@ -678,7 +735,7 @@ export async function readOrderLines(client: ODataClient, orders: string[]): Pro
     }
     catch (error) {
       const missing = extended && error instanceof OnecError && error.kind === 'http' && error.status === 400
-        && /Сегмент пути (Сумма|СуммаНДС|СтавкаНДС_Key|ПричинаОтмены_Key) не найден/i.test(error.message)
+        && /Сегмент пути (Сумма|СуммаНДС|СтавкаНДС_Key|ПричинаОтмены_Key|Характеристика_Key) не найден/i.test(error.message)
       if (!missing) throw error
       // Старые публикации продолжают отдавать состав без полей для обновления суммы сделки.
       extended = false
@@ -732,6 +789,7 @@ export function orderLinesOf(rows: OrderLineRow[]): NonNullable<OrderStatusRowT[
     return [{
       itemGuid: guid, qty: Math.max(0, Number(row.Количество) || 0), price: money(row.Цена),
       total: money(row.СуммаСНДС), cancelled: row.Отменено === true,
+      ...(row.reservedQty !== undefined ? { reservedQty: row.reservedQty } : {}),
       ...(row.soldByCashReceipt ? { soldByCashReceipt: true } : {}),
       ...(number ? { lineNumber: number } : {}),
       ...(knownMoney(row.Сумма) ? { netTotal: money(row.Сумма) } : {}),

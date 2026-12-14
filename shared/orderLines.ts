@@ -10,9 +10,10 @@ export interface OnecLine {
   qty: number
   price: number
   total: number
-  cancelled: boolean
   soldByCashReceipt?: boolean
   lineNumber?: string
+  cancelled: boolean
+  reservedQty?: number
   netTotal?: number
   vatAmount?: number
   vatRate?: number
@@ -34,6 +35,7 @@ export interface ShownLine {
   /** Итог строки с НДС из 1С; у снятой строки — 0. */
   total: number
   change: LineChange
+  reservedQty?: number
   wasQty: number | null
   wasPrice: number | null
 }
@@ -41,15 +43,15 @@ export interface ShownLine {
 const eq = (a: number, b: number) => Math.abs(a - b) < 0.005
 
 /** Строки 1С по товару: одинаковые товары складываются, отменённые не считаются. */
-function sumByGuid(lines: OnecLine[]): Map<string, { qty: number, price: number, total: number }> {
-  const out = new Map<string, { qty: number, price: number, total: number }>()
+function sumByGuid(lines: OnecLine[]): Map<string, { qty: number, price: number, total: number, reservedQty?: number }> {
+  const out = new Map<string, { qty: number, price: number, total: number, reservedQty?: number }>()
   for (const l of lines) {
     if (l.cancelled || l.qty <= 0) continue
     const k = l.guid.toLowerCase()
     const prev = out.get(k)
     out.set(k, prev
       ? { qty: Math.round((prev.qty + l.qty) * 1000) / 1000, price: l.price, total: Math.round((prev.total + l.total) * 100) / 100 }
-      : { qty: l.qty, price: l.price, total: l.total })
+      : { qty: l.qty, price: l.price, total: l.total, reservedQty: l.reservedQty })
   }
   return out
 }
@@ -75,14 +77,14 @@ export function mergeOrderLines(items: RequestLine[], onec: OnecLine[], names: (
     out.push({
       guid: k, name: it.name, sku: it.sku, unit: it.unit, qty: o.qty, price: o.price, total: o.total,
       change: q && p ? 'qty_price' : q ? 'qty' : p ? 'price' : 'same',
-      wasQty: q ? it.qty : null,
+      reservedQty: o.reservedQty, wasQty: q ? it.qty : null,
       wasPrice: p ? it.price : null,
     })
   }
   for (const [k, o] of now) {
     if (seen.has(k)) continue
     const n = names(k)
-    out.push({ guid: k, name: n?.name || 'Товар из заказа', sku: n?.sku ?? '', unit: n?.unit ?? '', qty: o.qty, price: o.price, total: o.total, change: 'added', wasQty: null, wasPrice: null })
+    out.push({ guid: k, name: n?.name || 'Товар из заказа', sku: n?.sku ?? '', unit: n?.unit ?? '', qty: o.qty, price: o.price, total: o.total, change: 'added', reservedQty: o.reservedQty, wasQty: null, wasPrice: null })
   }
   return out
 }
@@ -94,7 +96,7 @@ export function hasLineChanges(lines: ShownLine[]): boolean {
 
 /** Отпечаток строк 1С: меняется только при изменении состава, количества, цены, суммы или отмены. */
 export function onecLinesKey(lines: OnecLine[]): string {
-  return [...lines].map(l => `${l.guid.toLowerCase()}:${l.qty}:${l.price}:${l.total}:${l.cancelled ? 1 : 0}:${l.lineNumber ?? ""}:${l.netTotal ?? ""}:${l.vatAmount ?? ""}:${l.vatRate ?? ""}:${l.soldByCashReceipt ? 1 : 0}`).sort().join('|')
+  return [...lines].map(l => `${l.guid.toLowerCase()}:${l.qty}:${l.price}:${l.total}:${l.cancelled ? 1 : 0}:${l.lineNumber ?? ""}:${l.netTotal ?? ""}:${l.vatAmount ?? ""}:${l.vatRate ?? ""}:${l.reservedQty ?? ""}:${l.soldByCashReceipt ? 1 : 0}`).sort().join('|')
 }
 
 const fmt = (n: number) => String(n).replace('.', ',')

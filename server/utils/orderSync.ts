@@ -242,6 +242,7 @@ export function applyOnecLines(order: OrderRowDb, rows: NonNullable<OrderStatusR
     guid: l.itemGuid.toLowerCase(), qty: l.qty, price: l.price, total: l.total, cancelled: l.cancelled,
     ...(l.soldByCashReceipt ? { soldByCashReceipt: true } : {}),
     ...(l.lineNumber !== undefined ? { lineNumber: l.lineNumber } : {}),
+    ...(l.reservedQty !== undefined ? { reservedQty: l.reservedQty } : {}),
     ...(l.netTotal !== undefined ? { netTotal: l.netTotal } : {}),
     ...(l.vatAmount !== undefined ? { vatAmount: l.vatAmount } : {}),
     ...(l.vatRate !== undefined ? { vatRate: l.vatRate } : {}),
