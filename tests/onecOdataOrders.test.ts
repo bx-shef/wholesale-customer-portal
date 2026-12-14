@@ -531,8 +531,14 @@ describe('закрытие заказа через чек ККМ', () => {
     expect(calls.some(c => c.url.includes('ЭтапыГрафикаОплаты'))).toBe(false)
   })
 
-  it('не считает выдачей обычную отмену и строки с неподтверждённой причиной', async () => {
+  it('не считает выдачей обычную отмену или кассовую отметку без подтверждённой причины', async () => {
     expect((await read('Отказ')).row.status).toBe('cancelled')
-    expect((await read('#касса', [receiptLine, { ...receiptLine, LineNumber: '2', ПричинаОтмены_Key: G(90) }])).row.status).toBe('cancelled')
+    expect((await read('#касса', [{ ...receiptLine, ПричинаОтмены_Key: G(90) }])).row.status).toBe('cancelled')
+  })
+
+  it('считает заказ выполненным, но оставляет отменённой строку с другой причиной', async () => {
+    const { row } = await read('#касса', [receiptLine, { ...receiptLine, LineNumber: '2', ПричинаОтмены_Key: G(90) }])
+    expect(row.status).toBe('delivered')
+    expect(row.lines?.map(line => line.cancelled)).toEqual([false, true])
   })
 })

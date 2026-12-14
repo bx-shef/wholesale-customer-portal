@@ -432,13 +432,16 @@ export async function readOrderStatuses(client: ODataClient, now: Date): Promise
   catch (e) {
     console.warn(`[orders:odata] order lines unavailable, composition unchanged: ${(e as Error).name}`)
   }
-  // У закрытого заказа ALGENA все проданные по ККМ строки помечены отменёнными.
+  // В ALGENA выданные по чеку строки помечаются отменёнными с этой причиной.
+  // Другие отменённые строки в том же заказе не считаем проданными.
+  const soldByReceipt = (item: OrderLineRow) => item.Отменено === true
+    && ref(item.ПричинаОтмены_Key) === '28da17d6-90fb-11ea-9528-00155d008d00'
   const cashReceipts = new Set<string>()
   for (const d of live) {
     const key = keyOf(d)
     const own = lines?.get(key)
     if ((d.Статус ?? '').trim() !== 'Закрыт' || !/(?:^|\s)#касса(?=\s|$)/iu.test(d.Комментарий ?? '') || !own?.length) continue
-    if (own.every(item => item.Отменено === true && ref(item.ПричинаОтмены_Key) === '28da17d6-90fb-11ea-9528-00155d008d00')) {
+    if (own.some(soldByReceipt) && own.every(item => item.Отменено === true)) {
       cashReceipts.add(key)
     }
   }
@@ -474,7 +477,7 @@ export async function readOrderStatuses(client: ODataClient, now: Date): Promise
     }
     else if (shipped.has(k)) row.paymentDueUncertain = true
     const own = lines?.get(k)
-    if (own?.length) row.lines = orderLinesOf(cashReceipts.has(k) ? own.map(item => ({ ...item, Отменено: false })) : own)
+    if (own?.length) row.lines = orderLinesOf(cashReceipts.has(k) ? own.map(item => soldByReceipt(item) ? { ...item, Отменено: false } : item) : own)
     const linesKey = row.lines ? createHash('sha1').update(row.lines.map(l => `${l.itemGuid}:${l.qty}:${l.price}:${l.total}:${l.cancelled ? 1 : 0}:${l.lineNumber ?? ''}:${l.netTotal ?? ''}:${l.vatAmount ?? ''}:${l.vatRate ?? ''}`).join('|')).digest('hex').slice(0, 12) : ''
     // Без DataVersion — пустая версия: такой заказ считается изменённым на каждом прогоне.
     // Подтверждение доставки и задание (статус, дата) — в версии через статус и дату отгрузки:
