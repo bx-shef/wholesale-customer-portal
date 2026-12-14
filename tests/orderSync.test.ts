@@ -282,6 +282,11 @@ describe('синхронизация заявок', () => {
       applyOnecStatuses([status('cancelled')], deps)
       expect(applyOnecStatuses([status('delivered')], deps)).toBe(0)
       expect(deps.orders.byId(id)!.status).toBe('cancelled')
+
+      const sold = { itemGuid: g(1), qty: 1, price: 5, total: 6, cancelled: false, soldByCashReceipt: true }
+      expect(applyOnecStatuses([status('delivered', { lines: [sold] })], deps)).toBe(1)
+      expect(applyOnecStatuses([status('delivered', { lines: [sold] })], deps)).toBe(0)
+      expect(deps.orders.byId(id)!.status).toBe('delivered')
       expect(isForward('sent', 'new')).toBe(true)
       expect(isForward('delivered', 'cancelled')).toBe(false)
     })

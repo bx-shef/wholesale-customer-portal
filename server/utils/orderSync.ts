@@ -222,7 +222,10 @@ export function applyOnecStatuses(rows: OrderStatusRowT[], deps: Pick<OrderSyncD
     // Дата платежа — и без смены статуса: 1С ставит её при проведении реализации.
     if (r.paymentDueUncertain) deps.orders.setPaymentDue(order.id, null)
     else if (r.paymentDue) deps.orders.setPaymentDue(order.id, r.paymentDue)
-    if (!isForward(order.status, r.status)) continue
+    // Исправляем ранее ошибочно отменённую заявку только при подтверждённой выдаче по чеку.
+    const restoreCashSale = order.status === 'cancelled' && r.status === 'delivered'
+      && r.lines?.some(line => line.soldByCashReceipt === true && !line.cancelled)
+    if (!restoreCashSale && !isForward(order.status, r.status)) continue
     deps.orders.applyStatus(order.id, r.status, r.shipmentDate, r.number, iso)
     applied++
   }
@@ -237,6 +240,7 @@ export function applyOnecStatuses(rows: OrderStatusRowT[], deps: Pick<OrderSyncD
 export function applyOnecLines(order: OrderRowDb, rows: NonNullable<OrderStatusRowT['lines']>, orders: Pick<OrderStore, 'setOnecLines'>): boolean {
   const next: OnecLine[] = rows.map(l => ({
     guid: l.itemGuid.toLowerCase(), qty: l.qty, price: l.price, total: l.total, cancelled: l.cancelled,
+    ...(l.soldByCashReceipt ? { soldByCashReceipt: true } : {}),
     ...(l.lineNumber !== undefined ? { lineNumber: l.lineNumber } : {}),
     ...(l.netTotal !== undefined ? { netTotal: l.netTotal } : {}),
     ...(l.vatAmount !== undefined ? { vatAmount: l.vatAmount } : {}),
@@ -288,9 +292,11 @@ export async function reportToCrm(deps: Pick<OrderSyncDeps, 'orders' | 'b24'>, g
         })
       }
       const number = neutralizeBb(row.onec_number ?? '')
+      const receipt = status === 'delivered' && row.onec_lines && (JSON.parse(row.onec_lines) as OnecLine[]).some(l => l.soldByCashReceipt)
+      const statusLabel = receipt ? 'Выполнена (чек ККМ)' : (ONEC_STATUS_LABEL[status] ?? status)
       const text = row.crm_status === null
-        ? `Заказ в 1С создан: № ${number}. Статус: ${ONEC_STATUS_LABEL[status] ?? status}.`
-        : `Статус в 1С: ${ONEC_STATUS_LABEL[status] ?? status}${row.shipment_date ? `, отгрузка ${row.shipment_date}` : ''}.`
+        ? `Заказ в 1С создан: № ${number}. Статус: ${statusLabel}.`
+        : `Статус в 1С: ${statusLabel}${row.shipment_date ? `, отгрузка ${row.shipment_date}` : ''}.`
       await deps.b24.comment(row.deal_id!, text)
       deps.orders.crmReported(row.id, status)
       reported++

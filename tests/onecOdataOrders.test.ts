@@ -510,3 +510,35 @@ describe('заказ по OData: график оплаты из соглашен
     expect(posts(t.calls)[0]).not.toHaveProperty('ЭтапыГрафикаОплаты')
   })
 })
+
+describe('закрытие заказа через чек ККМ', () => {
+  const order = G(125)
+  const receiptReason = '28da17d6-90fb-11ea-9528-00155d008d00'
+  const receiptLine = { Ref_Key: order, LineNumber: '1', Номенклатура_Key: G(10), Количество: 3, Отменено: true, ПричинаОтмены_Key: receiptReason }
+
+  const read = async (comment: string, goods = [receiptLine]) => {
+    const t = onec({
+      existing: [{ Ref_Key: order, Number: 'ЛК-125', НомерПоДаннымКлиента: 'ЛК-125', Posted: true, Статус: 'Закрыт', Комментарий: comment }],
+      extra: { Document_ЗаказКлиента_Товары: goods },
+    })
+    const [result] = await readOrderStatuses(t.client, opts.now)
+    return { row: result!.row, calls: t.calls }
+  }
+
+  it('считает полную выдачу по чеку выполненной и не запрашивает дату оплаты', async () => {
+    const { row, calls } = await read('Продажа\n#касса от 08.12.2026')
+    expect(row).toMatchObject({ status: 'delivered', paymentDueUncertain: true, lines: [{ qty: 3, cancelled: false }] })
+    expect(calls.some(c => c.url.includes('ЭтапыГрафикаОплаты'))).toBe(false)
+  })
+
+  it('не считает выдачей обычную отмену или кассовую отметку без подтверждённой причины', async () => {
+    expect((await read('Отказ')).row.status).toBe('cancelled')
+    expect((await read('#касса', [{ ...receiptLine, ПричинаОтмены_Key: G(90) }])).row.status).toBe('cancelled')
+  })
+
+  it('считает заказ выполненным, но оставляет отменённой строку с другой причиной', async () => {
+    const { row } = await read('#касса', [receiptLine, { ...receiptLine, LineNumber: '2', ПричинаОтмены_Key: G(90) }])
+    expect(row.status).toBe('delivered')
+    expect(row.lines?.map(line => line.cancelled)).toEqual([false, true])
+  })
+})

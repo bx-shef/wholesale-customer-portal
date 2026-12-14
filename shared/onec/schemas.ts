@@ -180,6 +180,7 @@ export const OrderStatusRow = z.object({
     price: Money,
     total: Money,
     cancelled: z.boolean().default(false),
+    soldByCashReceipt: z.boolean().optional(),
     lineNumber: z.string().min(1).optional(),
     netTotal: Money.optional(),
     vatAmount: Money.optional(),
