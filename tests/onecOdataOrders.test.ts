@@ -510,3 +510,35 @@ describe('заказ по OData: график оплаты из соглашен
     expect(posts(t.calls)[0]).not.toHaveProperty('ЭтапыГрафикаОплаты')
   })
 })
+
+describe('резерв в статусе заказа 1С', () => {
+  it('передаёт частичный резерв и меняет версию после его снятия', async () => {
+    const order = G(121)
+    const item = G(122)
+    const characteristic = G(123)
+    const existing = [{ Ref_Key: order, Number: 'ЛК-121', НомерПоДаннымКлиента: 'ЛК-121', Posted: true, Статус: 'НаСогласовании', DataVersion: 'v1' }]
+    const goods = [{ Ref_Key: order, LineNumber: '2', Номенклатура_Key: item, Характеристика_Key: characteristic, Количество: 346 }]
+    const record = {
+      ЗаказНаОтгрузку: order, ЗаказНаОтгрузку_Type: 'StandardODATA.Document_ЗаказКлиента',
+      Номенклатура_Key: item, Характеристика_Key: characteristic,
+      ТипЗаписиРаспределенияЗапасов: 1,
+    }
+    const read = async (reserved: number) => {
+      const t = onec({ existing, extra: {
+        Document_ЗаказКлиента_Товары: goods,
+        InformationRegister_РаспределениеЗапасов: [
+          { ...record, Состояние: 'ОжидаемаяОтгрузка', Зарезервировано: 0 },
+          { ...record, Состояние: 'ВРезерве', Зарезервировано: reserved },
+        ],
+      } })
+      const [row] = await readOrderStatuses(t.client, opts.now)
+      expect(t.calls.some(c => c.url.includes('РаспределениеЗапасов') && c.url.includes(order))).toBe(true)
+      return row!
+    }
+    const partial = await read(196)
+    expect(OrderStatusRow.parse(partial.row).lines?.[0]).toMatchObject({ qty: 346, reservedQty: 196 })
+    const released = await read(0)
+    expect(released.row.lines?.[0]).not.toHaveProperty('reservedQty')
+    expect(released.version).not.toBe(partial.version)
+  })
+})
