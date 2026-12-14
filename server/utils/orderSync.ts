@@ -222,7 +222,10 @@ export function applyOnecStatuses(rows: OrderStatusRowT[], deps: Pick<OrderSyncD
     // Дата платежа — и без смены статуса: 1С ставит её при проведении реализации.
     if (r.paymentDueUncertain) deps.orders.setPaymentDue(order.id, null)
     else if (r.paymentDue) deps.orders.setPaymentDue(order.id, r.paymentDue)
-    if (!isForward(order.status, r.status)) continue
+    // Исправляем ранее ошибочно отменённую заявку только при подтверждённой выдаче по чеку.
+    const restoreCashSale = order.status === 'cancelled' && r.status === 'delivered'
+      && r.lines?.some(line => line.soldByCashReceipt === true && !line.cancelled)
+    if (!restoreCashSale && !isForward(order.status, r.status)) continue
     deps.orders.applyStatus(order.id, r.status, r.shipmentDate, r.number, iso)
     applied++
   }
