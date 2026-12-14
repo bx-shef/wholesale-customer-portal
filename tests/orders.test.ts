@@ -443,6 +443,11 @@ describe('сделка в CRM', () => {
     expect(await createB24Orders(h.call).setPaymentDue(40, '2026-12-21')).toBe('skip')
     await createB24Orders(h.call).moveDeal(40, 'C2:NEED', { paymentDue: '2026-12-21' })
     expect(h.calls.some(c => c.method === 'crm.item.update')).toBe(false)
+    const relinked = fake([], [], { items: { 40: { originatorId: DEAL_ORIGINATOR, originId: 'different-request' } } })
+    const relinkedOrders = createB24Orders(relinked.call)
+    expect(await relinkedOrders.setPaymentDue(40, '2026-12-21', 'original-request')).toBe('skip')
+    await relinkedOrders.moveDeal(40, 'C2:NEED', { paymentDue: '2026-12-21', expectedOriginId: 'original-request' })
+    expect(relinked.calls.some(c => c.method === 'crm.item.update')).toBe(false)
     expect(h.calls.some(x => x.method === 'crm.item.update')).toBe(false)
     // Два поля с одним названием или сбой чтения полей — стадия уходит без них.
     const dup = fake([], [], { fields: { ...DEAL_FIELDS, ufCrm_2: DEAL_FIELDS.ufCrm_1624691505618 } })
