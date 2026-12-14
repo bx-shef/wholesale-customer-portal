@@ -433,32 +433,40 @@ export async function readOrderStatuses(client: ODataClient, now: Date): Promise
   }
   // Дата платежа по остатку — только отгруженным и доставленным (ТЗ: «при переходе на Отгружен»):
   // у реализации её считает 1С при проведении. Сбой — без даты, статусы идут.
-  let due = new Map<string, string>()
-  const shippedKeys = live.filter((d) => {
+  let due = new Map<string, string | null>()
+  const shippedKeys = docs.filter((d) => {
+    if (d.DeletionMark || !d.Posted) return false
     if (cancelled.has(keyOf(d))) return false
     const st = orderStatusOf(d, states?.get(keyOf(d)), { trip: shipping.trips.get(keyOf(d)) })
     return st === 'shipped' || st === 'delivered'
   }).map(keyOf)
+  const shipped = new Set(shippedKeys)
   try {
     due = await readPaymentDue(client, shippedKeys)
   }
   catch (e) {
     console.warn(`[orders:odata] payment schedule unavailable, no payment date: ${(e as Error).name}`)
+    due = new Map(shippedKeys.map(key => [key, null]))
   }
   return docs.flatMap((d) => {
     const k = keyOf(d)
     const row = orderStatusRow(d, `2000-01-01T00:00:00${ONEC_TZ}`, states?.get(k), { allLinesCancelled: cancelled.has(k), trip: shipping.trips.get(k) })
     if (!row) return []
     row.deliveryConfirmed = shipping.confirmed.has(row.orderGuid)
-    if (due.has(k)) row.paymentDue = due.get(k)!
+    if (due.has(k)) {
+      const day = due.get(k)
+      if (day === null) row.paymentDueUncertain = true
+      else if (day) row.paymentDue = day
+    }
+    else if (shipped.has(k)) row.paymentDueUncertain = true
     const own = lines?.get(k)
     if (own?.length) row.lines = orderLinesOf(own)
-    const linesKey = row.lines ? createHash('sha1').update(row.lines.map(l => `${l.itemGuid}:${l.qty}:${l.price}:${l.cancelled ? 1 : 0}`).join('|')).digest('hex').slice(0, 12) : ''
+    const linesKey = row.lines ? createHash('sha1').update(row.lines.map(l => `${l.itemGuid}:${l.qty}:${l.price}:${l.total}:${l.cancelled ? 1 : 0}:${l.lineNumber ?? ''}:${l.netTotal ?? ''}:${l.vatAmount ?? ''}:${l.vatRate ?? ''}`).join('|')).digest('hex').slice(0, 12) : ''
     // Без DataVersion — пустая версия: такой заказ считается изменённым на каждом прогоне.
     // Подтверждение доставки и задание (статус, дата) — в версии через статус и дату отгрузки:
     // меняются по другим документам, а не по заказу.
     // Дата платежа — тоже в версии: её пишет проведение реализации, а не правка заказа.
-    return [{ row, version: d.DataVersion ? `${d.DataVersion}|${row.status}|${row.shipmentDate ?? ''}|${row.deliveryConfirmed ? 1 : 0}${linesKey ? `|${linesKey}` : ''}${row.paymentDue ? `|${row.paymentDue}` : ''}` : '' }]
+    return [{ row, version: d.DataVersion ? `${d.DataVersion}|${row.status}|${row.shipmentDate ?? ''}|${row.deliveryConfirmed ? 1 : 0}${linesKey ? `|${linesKey}` : ''}${row.paymentDue ? `|${row.paymentDue}` : ''}${row.paymentDueUncertain ? '|due-uncertain' : ''}` : '' }]
   })
 }
 
@@ -478,25 +486,125 @@ export function latestPaymentDay(rows: Array<{ key: string, ДатаПлатеж
  * даты 1С считает при проведении реализации — ответ программиста 1С 08.12.2026), у кого такой
  * реализации с этапами нет — этапы самого заказа.
  */
-export async function readPaymentDue(client: ODataClient, orders: string[]): Promise<Map<string, string>> {
+export async function readPaymentDue(client: ODataClient, orders: string[]): Promise<Map<string, string | null>> {
   if (!orders.length) return new Map()
   const stages: Array<{ doc: string, key: string, ДатаПлатежа?: string }> = []
   for (const $filter of orFilters(orders.map(g => `Заказ eq ${orderRef(g)}`))) {
-    const rows = await client.list<{ Ref_Key: string, Заказ?: string, ДатаПлатежа?: string }>('Document_РеализацияТоваровУслуг_ЭтапыГрафикаОплаты', { $select: 'Ref_Key,Заказ,ДатаПлатежа', $filter })
+    const rows = await listAll<{ Ref_Key: string, LineNumber?: string, Заказ?: string, ДатаПлатежа?: string }>(client, 'Document_РеализацияТоваровУслуг_ЭтапыГрафикаОплаты', { $select: 'Ref_Key,LineNumber,Заказ,ДатаПлатежа', $filter }, 'Ref_Key,LineNumber')
     for (const r of rows) if (r.Заказ) stages.push({ doc: r.Ref_Key.toLowerCase(), key: r.Заказ.toLowerCase(), ДатаПлатежа: r.ДатаПлатежа })
   }
   // Только проведённые и не помеченные на удаление реализации: черновик или удалённая с поздней
   // датой не должны сдвинуть дату платежа.
   const live = new Set<string>()
   for (const $filter of orFilters([...new Set(stages.map(r => r.doc))].map(g => `Ref_Key eq guid'${assertGuid(g)}'`))) {
-    const docs = await client.list<{ Ref_Key: string, Posted?: boolean, DeletionMark?: boolean }>('Document_РеализацияТоваровУслуг', { $select: 'Ref_Key,Posted,DeletionMark', $filter })
+    const docs = await listAll<{ Ref_Key: string, Posted?: boolean, DeletionMark?: boolean }>(client, 'Document_РеализацияТоваровУслуг', { $select: 'Ref_Key,Posted,DeletionMark', $filter })
     for (const d of docs) if (d.Posted && !d.DeletionMark) live.add(d.Ref_Key.toLowerCase())
   }
-  const out = latestPaymentDay(stages.filter(r => live.has(r.doc)))
-  const rest = orders.filter(g => !out.has(g))
+  const out: Map<string, string | null> = latestPaymentDay(stages.filter(r => live.has(r.doc)))
+
+  // Пустой заказ этапа связываем с шапкой только если все товарные строки относятся к этому заказу.
+  const uncertain = new Set<string>()
+  try {
+    const headers = new Map<string, string | null>()
+    const requested = new Set(orders.map(g => g.toLowerCase()))
+    const involved = new Map<string, Set<string>>()
+    const remember = (doc: string, order: string | null) => {
+      if (!order || !requested.has(order)) return
+      if (!involved.has(doc)) involved.set(doc, new Set())
+      involved.get(doc)!.add(order)
+    }
+    for (const stage of stages) if (live.has(stage.doc)) remember(stage.doc, stage.key)
+    for (const $filter of orFilters(orders.map(g => `ЗаказКлиента eq ${orderRef(g)}`))) {
+      const docs = await listAll<{ Ref_Key: string, ЗаказКлиента?: string, Posted?: boolean, DeletionMark?: boolean }>(
+        client, 'Document_РеализацияТоваровУслуг',
+        { $select: 'Ref_Key,ЗаказКлиента,Posted,DeletionMark', $filter },
+      )
+      for (const d of docs) {
+        const order = ref(d.ЗаказКлиента)
+        const doc = d.Ref_Key.toLowerCase()
+        if (d.Posted && !d.DeletionMark && order && requested.has(order)) {
+          headers.set(doc, order)
+          remember(doc, order)
+        }
+      }
+      // В общей реализации заказ может быть указан в товаре, а шапка относится к другому заказу.
+      const goods = await listAll<{ Ref_Key: string, LineNumber?: string, ЗаказКлиента?: string }>(
+        client, 'Document_РеализацияТоваровУслуг_Товары',
+        { $select: 'Ref_Key,LineNumber,ЗаказКлиента', $filter }, 'Ref_Key,LineNumber',
+      )
+      for (const item of goods) remember(item.Ref_Key.toLowerCase(), ref(item.ЗаказКлиента))
+    }
+    const missingHeaders = [...involved.keys()].filter(doc => !headers.has(doc))
+    for (const $filter of orFilters(missingHeaders.map(g => `Ref_Key eq guid'${assertGuid(g)}'`))) {
+      const docs = await listAll<{ Ref_Key: string, ЗаказКлиента?: string, Posted?: boolean, DeletionMark?: boolean }>(
+        client, 'Document_РеализацияТоваровУслуг',
+        { $select: 'Ref_Key,ЗаказКлиента,Posted,DeletionMark', $filter },
+      )
+      for (const d of docs) {
+        if (!d.Posted || d.DeletionMark) continue
+        const doc = d.Ref_Key.toLowerCase()
+        const order = ref(d.ЗаказКлиента)
+        headers.set(doc, order)
+        remember(doc, order)
+      }
+    }
+    const valid = new Set<string>()
+    const mixed = new Set<string>()
+
+    const headerStages: Array<{ doc: string, key: string | null, ДатаПлатежа?: string }> = []
+    for (const $filter of orFilters([...headers.keys()].map(g => `Ref_Key eq guid'${assertGuid(g)}'`))) {
+      const items = await listAll<{ Ref_Key: string, LineNumber?: string, ЗаказКлиента?: string, ЗаказКлиента_Type?: string }>(
+        client, 'Document_РеализацияТоваровУслуг_Товары',
+        { $select: 'Ref_Key,LineNumber,ЗаказКлиента,ЗаказКлиента_Type', $filter }, 'Ref_Key,LineNumber',
+      )
+      for (const item of items) {
+        const doc = item.Ref_Key.toLowerCase()
+        const order = headers.get(doc)
+        if (!headers.has(doc)) continue
+        const itemOrder = ref(item.ЗаказКлиента)
+        remember(doc, itemOrder)
+        if (itemOrder === order && item.ЗаказКлиента_Type === 'StandardODATA.Document_ЗаказКлиента') valid.add(doc)
+        else mixed.add(doc)
+      }
+      const rows = await listAll<{ Ref_Key: string, LineNumber?: string, Заказ?: string, ДатаПлатежа?: string }>(
+        client, 'Document_РеализацияТоваровУслуг_ЭтапыГрафикаОплаты',
+        { $select: 'Ref_Key,LineNumber,Заказ,ДатаПлатежа', $filter }, 'Ref_Key,LineNumber',
+      )
+      for (const row of rows) {
+        const doc = row.Ref_Key.toLowerCase()
+        const order = headers.get(doc)
+        const stageOrder = ref(row.Заказ)
+        if (!headers.has(doc)) continue
+        remember(doc, stageOrder)
+        if (stageOrder && stageOrder !== order) mixed.add(doc)
+        if (!stageOrder) headerStages.push({ doc, key: order ?? null, ДатаПлатежа: row.ДатаПлатежа })
+      }
+    }
+    for (const row of headerStages) {
+      if (!row.key || !valid.has(row.doc) || mixed.has(row.doc)) {
+        for (const order of involved.get(row.doc) ?? []) uncertain.add(order)
+      }
+    }
+    for (const order of uncertain) out.set(order, null)
+    const safeStages = headerStages.flatMap(r => r.key && valid.has(r.doc) && !mixed.has(r.doc) && !uncertain.has(r.key) ? [{ key: r.key, ДатаПлатежа: r.ДатаПлатежа }] : [])
+    for (const [order, day] of latestPaymentDay(safeStages)) {
+      if (!out.has(order) || day > (out.get(order) ?? '')) out.set(order, day)
+    }
+  }
+  catch (error) {
+    // Старые публикации могут не содержать поля или табличную часть; сетевые ошибки не скрываем.
+    const missing = error instanceof OnecError && error.kind === 'http' && error.status === 400
+      && /Сегмент пути (ЗаказКлиента|ЗаказКлиента_Type|Document_РеализацияТоваровУслуг_Товары) не найден/i.test(error.message)
+    if (!missing) throw error
+    console.warn('[orders:odata] payment date: header fallback unavailable in this publication')
+    for (const order of orders) if (!out.has(order.toLowerCase())) uncertain.add(order.toLowerCase())
+    for (const order of uncertain) out.set(order, null)
+  }
+
+  const rest = orders.filter(g => !out.has(g) && !uncertain.has(g.toLowerCase()))
   const own: Array<{ key: string, ДатаПлатежа?: string }> = []
   for (const $filter of orFilters(rest.map(g => `Ref_Key eq guid'${assertGuid(g)}'`))) {
-    const rows = await client.list<{ Ref_Key: string, ДатаПлатежа?: string }>('Document_ЗаказКлиента_ЭтапыГрафикаОплаты', { $select: 'Ref_Key,ДатаПлатежа', $filter })
+    const rows = await listAll<{ Ref_Key: string, LineNumber?: string, ДатаПлатежа?: string }>(client, 'Document_ЗаказКлиента_ЭтапыГрафикаОплаты', { $select: 'Ref_Key,LineNumber,ДатаПлатежа', $filter }, 'Ref_Key,LineNumber')
     for (const r of rows) own.push({ key: r.Ref_Key.toLowerCase(), ДатаПлатежа: r.ДатаПлатежа })
   }
   for (const [k, v] of latestPaymentDay(own)) out.set(k, v)
@@ -522,16 +630,71 @@ export async function readAllLinesCancelled(client: ODataClient, orders: string[
   return new Set([...lines].filter(([, c]) => c.off === c.all).map(([k]) => k))
 }
 
-export interface OrderLineRow { Ref_Key: string, LineNumber?: string | number, Номенклатура_Key?: string, Количество?: number, Цена?: number, СуммаСНДС?: number, Отменено?: boolean }
+export interface OrderLineRow {
+  Ref_Key: string
+  LineNumber?: string | number
+  Номенклатура_Key?: string
+  Количество?: number
+  Цена?: number
+  Сумма?: number
+  СуммаНДС?: number
+  СуммаСНДС?: number
+  СтавкаНДС_Key?: string
+  vatRate?: number
+  Отменено?: boolean
+}
 
 /** Строки «Товары» заказов (задача 2797): что сейчас в заказе после правок менеджера. */
 export async function readOrderLines(client: ODataClient, orders: string[]): Promise<Map<string, OrderLineRow[]>> {
   const out = new Map<string, OrderLineRow[]>()
+  const basic = 'Ref_Key,LineNumber,Номенклатура_Key,Количество,Цена,СуммаСНДС,Отменено'
+  const detailed = `${basic},Сумма,СуммаНДС,СтавкаНДС_Key`
+  let extended = true
   for (const $filter of orFilters(orders.map(g => `Ref_Key eq guid'${assertGuid(g)}'`))) {
-    const rows = await listAll<OrderLineRow>(client, 'Document_ЗаказКлиента_Товары', { $select: 'Ref_Key,LineNumber,Номенклатура_Key,Количество,Цена,СуммаСНДС,Отменено', $filter }, 'Ref_Key,LineNumber')
-    for (const r of rows) {
-      const k = r.Ref_Key.toLowerCase()
-      out.set(k, [...(out.get(k) ?? []), r])
+    let rows: OrderLineRow[]
+    try {
+      rows = await listAll<OrderLineRow>(client, 'Document_ЗаказКлиента_Товары', { $select: extended ? detailed : basic, $filter }, 'Ref_Key,LineNumber')
+    }
+    catch (error) {
+      const missing = extended && error instanceof OnecError && error.kind === 'http' && error.status === 400
+        && /Сегмент пути (Сумма|СуммаНДС|СтавкаНДС_Key) не найден/i.test(error.message)
+      if (!missing) throw error
+      // Старые публикации продолжают отдавать состав без полей для обновления суммы сделки.
+      extended = false
+      console.warn('[orders:odata] order tax details unavailable in this publication')
+      rows = await listAll<OrderLineRow>(client, 'Document_ЗаказКлиента_Товары', { $select: basic, $filter }, 'Ref_Key,LineNumber')
+    }
+    for (const row of rows) {
+      const key = row.Ref_Key.toLowerCase()
+      out.set(key, [...(out.get(key) ?? []), row])
+    }
+  }
+  const rows = [...out.values()].flat()
+  const keys = [...new Set(rows.map(row => ref(row.СтавкаНДС_Key)).filter((key): key is string => !!key))]
+  if (keys.length) {
+    try {
+      const rates = new Map<string, number>()
+      for (const $filter of orFilters(keys.map(key => `Ref_Key eq guid'${assertGuid(key)}'`))) {
+        const found = await listAll<{ Ref_Key: string, Ставка?: number, Description?: string }>(
+          client, 'Catalog_СтавкиНДС', { $select: 'Ref_Key,Ставка,Description', $filter },
+        )
+        for (const row of found) {
+          const match = /(\d+(?:[.,]\d+)?)\s*%/.exec(row.Description ?? '')
+          const rate = typeof row.Ставка === 'number' && Number.isFinite(row.Ставка)
+            ? row.Ставка
+            : match ? Number(match[1]!.replace(',', '.')) : /без\s*ндс/i.test(row.Description ?? '') ? 0 : null
+          if (rate !== null && rate >= 0 && rate <= 100) rates.set(row.Ref_Key.toLowerCase(), rate)
+        }
+      }
+      for (const row of rows) {
+        const key = ref(row.СтавкаНДС_Key)
+        const rate = key ? rates.get(key) : undefined
+        if (rate !== undefined) row.vatRate = rate
+      }
+    }
+    catch (error) {
+      // Без точной ставки состав останется доступен; строку с неизвестным налогом в CRM не записываем.
+      console.warn(`[orders:odata] order tax rates unavailable: ${(error as Error).name}`)
     }
   }
   return out
@@ -539,11 +702,20 @@ export async function readOrderLines(client: ODataClient, orders: string[]): Pro
 
 /** Строки 1С → строки контракта; без товара — пропуск. */
 export function orderLinesOf(rows: OrderLineRow[]): NonNullable<OrderStatusRowT['lines']> {
-  return rows.flatMap((r) => {
-    const g = ref(r.Номенклатура_Key)
-    if (!g) return []
-    const money = (v: number | undefined) => (typeof v === 'number' && Number.isFinite(v) ? Math.round(v * 100) / 100 : 0)
-    return [{ itemGuid: g, qty: Math.max(0, Number(r.Количество) || 0), price: money(r.Цена), total: money(r.СуммаСНДС), cancelled: r.Отменено === true }]
+  return rows.flatMap((row) => {
+    const guid = ref(row.Номенклатура_Key)
+    if (!guid) return []
+    const money = (value: number | undefined) => (typeof value === 'number' && Number.isFinite(value) ? Math.round(value * 100) / 100 : 0)
+    const knownMoney = (value: number | undefined) => typeof value === 'number' && Number.isFinite(value)
+    const number = String(row.LineNumber ?? '').trim()
+    return [{
+      itemGuid: guid, qty: Math.max(0, Number(row.Количество) || 0), price: money(row.Цена),
+      total: money(row.СуммаСНДС), cancelled: row.Отменено === true,
+      ...(number ? { lineNumber: number } : {}),
+      ...(knownMoney(row.Сумма) ? { netTotal: money(row.Сумма) } : {}),
+      ...(knownMoney(row.СуммаНДС) ? { vatAmount: money(row.СуммаНДС) } : {}),
+      ...(row.vatRate !== undefined ? { vatRate: row.vatRate } : {}),
+    }]
   })
 }
 

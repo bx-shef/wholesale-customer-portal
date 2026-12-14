@@ -174,12 +174,24 @@ export const OrderStatusRow = z.object({
    * Строки заказа в 1С сейчас (задача 2797): менеджер мог поменять количество, цену, состав.
    * Цена — без НДС, `total` — итог строки с НДС. Нет поля — ЛК состав не трогает.
    */
-  lines: z.array(z.object({ itemGuid: Guid, qty: z.number().nonnegative(), price: Money, total: Money, cancelled: z.boolean().default(false) })).max(1000).optional(),
+  lines: z.array(z.object({
+    itemGuid: Guid,
+    qty: z.number().nonnegative(),
+    price: Money,
+    total: Money,
+    cancelled: z.boolean().default(false),
+    lineNumber: z.string().min(1).optional(),
+    netTotal: Money.optional(),
+    vatAmount: Money.optional(),
+    vatRate: z.number().nonnegative().max(100).optional(),
+  })).max(1000).optional(),
   /**
    * Дата платежа по остатку — самый поздний этап графика оплаты (ТЗ клиента 08.12.2026): из
    * реализации по заказу, иначе из заказа. Нет поля или `null` — даты нет, ЛК поле сделки не трогает.
    */
   paymentDue: DateOnly.nullable().optional(),
+  /** Источник не может достоверно определить дату — не отправлять ранее сохранённую в CRM. */
+  paymentDueUncertain: z.boolean().optional(),
   changedAt: DateTime,
 })
 

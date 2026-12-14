@@ -56,6 +56,126 @@ describe('дата платежа по остатку из 1С', () => {
     ])).toEqual(new Map([['a', '2026-12-24']]))
   })
 
+  it('не теряет дату по явной ссылке, когда поле заказа в шапке не опубликовано', async () => {
+    const fetch: typeof globalThis.fetch = async (u) => {
+      const url = decodeURIComponent(String(u))
+      if (url.includes('Document_РеализацияТоваровУслуг_ЭтапыГрафикаОплаты')) return Response.json({ value: [
+        { Ref_Key: G(90), Заказ: G(1), ДатаПлатежа: '2027-01-15T00:00:00' },
+      ] })
+      if (url.includes('ЗаказКлиента eq')) return Response.json({ 'odata.error': { message: { value: 'Сегмент пути ЗаказКлиента не найден!' } } }, { status: 400 })
+      return Response.json({ value: [{ Ref_Key: G(90), Posted: true, DeletionMark: false }] })
+    }
+    const client = new ODataClient({ baseUrl: 'https://x/b/odata/standard.odata', auth: { kind: 'bearer', token: 't' }, fetch })
+    expect(await readPaymentDue(client, [G(1)])).toEqual(new Map([[G(1), '2027-01-15']]))
+  })
+
+  it('не подменяет результат при сетевой ошибке чтения шапки', async () => {
+    const fetch: typeof globalThis.fetch = async (u) => {
+      const url = decodeURIComponent(String(u))
+      if (url.includes('ЗаказКлиента eq')) throw new Error('network')
+      return Response.json({ value: [] })
+    }
+    const client = new ODataClient({ baseUrl: 'https://x/b/odata/standard.odata', auth: { kind: 'bearer', token: 't' }, fetch })
+    await expect(readPaymentDue(client, [G(1)])).rejects.toThrow()
+  })
+
+  it('проверяет товарные строки на всех страницах реализации', async () => {
+    const fetch: typeof globalThis.fetch = async (u) => {
+      const url = new URL(String(u))
+      const set = decodeURIComponent(url.pathname.split('/').at(-1)!)
+      if (set === 'Document_РеализацияТоваровУслуг') return Response.json({ value: [
+        { Ref_Key: G(90), ЗаказКлиента: G(1), Posted: true, DeletionMark: false },
+      ] })
+      if (set === 'Document_РеализацияТоваровУслуг_Товары') {
+        const row = { Ref_Key: G(90), ЗаказКлиента: G(1), ЗаказКлиента_Type: 'StandardODATA.Document_ЗаказКлиента' }
+        return Response.json({ value: url.searchParams.get('$skip') === '0'
+          ? Array.from({ length: 5000 }, (_, i) => ({ ...row, LineNumber: String(i + 1) }))
+          : [{ ...row, LineNumber: '5001', ЗаказКлиента: G(2) }] })
+      }
+      if (set === 'Document_РеализацияТоваровУслуг_ЭтапыГрафикаОплаты' && url.searchParams.get('$filter')?.includes('Ref_Key eq')) return Response.json({ value: [
+        { Ref_Key: G(90), LineNumber: '1', Заказ: '', ДатаПлатежа: '2027-01-15T00:00:00' },
+      ] })
+      return Response.json({ value: [] })
+    }
+    const client = new ODataClient({ baseUrl: 'https://x/b/odata/standard.odata', auth: { kind: 'bearer', token: 't' }, fetch })
+    expect(await readPaymentDue(client, [G(1)])).toEqual(new Map([[G(1), null]]))
+  })
+  it.each([true, false])('не подставляет дату при неоднозначной реализации, есть явный этап: %s', async (hasExplicit) => {
+    const fetch: typeof globalThis.fetch = async (u) => {
+      const url = new URL(String(u))
+      const set = decodeURIComponent(url.pathname.split('/').at(-1)!)
+      const filter = url.searchParams.get('$filter') ?? ''
+      if (set === 'Document_РеализацияТоваровУслуг') return Response.json({ value: [
+        { Ref_Key: G(90), ЗаказКлиента: G(1), Posted: true, DeletionMark: false },
+      ] })
+      if (set === 'Document_РеализацияТоваровУслуг_Товары') return Response.json({ value: [
+        { Ref_Key: G(90), LineNumber: '1', ЗаказКлиента: G(1), ЗаказКлиента_Type: 'StandardODATA.Document_ЗаказКлиента' },
+        { Ref_Key: G(90), LineNumber: '2', ЗаказКлиента: G(2), ЗаказКлиента_Type: 'StandardODATA.Document_ЗаказКлиента' },
+      ] })
+      if (set === 'Document_РеализацияТоваровУслуг_ЭтапыГрафикаОплаты') {
+        const explicit = hasExplicit ? [{ Ref_Key: G(90), LineNumber: '1', Заказ: G(1), ДатаПлатежа: '2027-01-10T00:00:00' }] : []
+        return Response.json({ value: filter.includes('Ref_Key eq')
+          ? [...explicit, { Ref_Key: G(90), LineNumber: '2', Заказ: '', ДатаПлатежа: '2027-01-15T00:00:00' }]
+          : explicit })
+      }
+      return Response.json({ value: [
+        { Ref_Key: G(1), ДатаПлатежа: '2027-01-05T00:00:00' },
+        { Ref_Key: G(2), ДатаПлатежа: '2027-01-05T00:00:00' },
+      ] })
+    }
+    const client = new ODataClient({ baseUrl: 'https://x/b/odata/standard.odata', auth: { kind: 'bearer', token: 't' }, fetch })
+    expect(await readPaymentDue(client, [G(1), G(2)])).toEqual(new Map([[G(1), null], [G(2), null]]))
+  })
+  it('находит неоднозначную реализацию по товару, если заказ шапки вне выборки', async () => {
+    const fetch: typeof globalThis.fetch = async (u) => {
+      const url = new URL(String(u))
+      const set = decodeURIComponent(url.pathname.split('/').at(-1)!)
+      const filter = url.searchParams.get('$filter') ?? ''
+      if (set === 'Document_РеализацияТоваровУслуг') return Response.json({ value: filter.includes('ЗаказКлиента eq') ? [] : [
+        { Ref_Key: G(90), ЗаказКлиента: G(1), Posted: true, DeletionMark: false },
+      ] })
+      if (set === 'Document_РеализацияТоваровУслуг_Товары') return Response.json({ value: [
+        { Ref_Key: G(90), LineNumber: '1', ЗаказКлиента: G(2), ЗаказКлиента_Type: 'StandardODATA.Document_ЗаказКлиента' },
+      ] })
+      if (set === 'Document_РеализацияТоваровУслуг_ЭтапыГрафикаОплаты') return Response.json({ value: filter.includes('Ref_Key eq') ? [
+        { Ref_Key: G(90), LineNumber: '1', Заказ: '', ДатаПлатежа: '2027-01-15T00:00:00' },
+      ] : [] })
+      return Response.json({ value: [{ Ref_Key: G(2), ДатаПлатежа: '2027-01-05T00:00:00' }] })
+    }
+    const client = new ODataClient({ baseUrl: 'https://x/b/odata/standard.odata', auth: { kind: 'bearer', token: 't' }, fetch })
+    expect(await readPaymentDue(client, [G(2)])).toEqual(new Map([[G(2), null]]))
+  })
+  it('дата берётся из этапа реализации, если заказ указан только в шапке', async () => {
+    const fetch: typeof globalThis.fetch = async (u) => {
+      const url = decodeURIComponent(String(u))
+      const set = decodeURIComponent(new URL(String(u)).pathname.split('/').at(-1)!)
+      if (set === 'Document_РеализацияТоваровУслуг') {
+        if (url.includes('ЗаказКлиента')) return Response.json({ value: [
+          { Ref_Key: G(90), ЗаказКлиента: G(1), Posted: true, DeletionMark: false },
+          { Ref_Key: G(91), ЗаказКлиента: G(1), Posted: true, DeletionMark: true },
+          { Ref_Key: G(92), ЗаказКлиента: G(1), Posted: false, DeletionMark: false },
+          { Ref_Key: G(93), ЗаказКлиента: G(2), Posted: true, DeletionMark: false },
+        ] })
+        return Response.json({ value: [{ Ref_Key: G(93), Posted: true, DeletionMark: false }] })
+      }
+      if (set === 'Document_РеализацияТоваровУслуг_Товары') return Response.json({ value: [
+        { Ref_Key: G(90), LineNumber: '1', ЗаказКлиента: G(1), ЗаказКлиента_Type: 'StandardODATA.Document_ЗаказКлиента' },
+      ] })
+      if (set === 'Document_РеализацияТоваровУслуг_ЭтапыГрафикаОплаты') {
+        if (url.includes('Заказ eq')) return Response.json({ value: [
+          { Ref_Key: G(93), Заказ: G(1), ДатаПлатежа: '2027-01-10T00:00:00' },
+        ] })
+        return Response.json({ value: [
+          { Ref_Key: G(90), LineNumber: '1', Заказ: '', ДатаПлатежа: '2027-01-15T00:00:00' },
+          { Ref_Key: G(91), LineNumber: '1', Заказ: '', ДатаПлатежа: '2028-01-01T00:00:00' },
+          { Ref_Key: G(92), LineNumber: '1', Заказ: '', ДатаПлатежа: '2029-01-01T00:00:00' },
+        ] })
+      }
+      return Response.json({ value: [] })
+    }
+    const client = new ODataClient({ baseUrl: 'https://x/b/odata/standard.odata', auth: { kind: 'bearer', token: 't' }, fetch })
+    expect(await readPaymentDue(client, [G(1)])).toEqual(new Map([[G(1), '2027-01-15']]))
+  })
   it('реализация главнее заказа; без реализации — этапы заказа', async () => {
     const asked: string[] = []
     const fetch: typeof globalThis.fetch = async (u) => {
@@ -76,7 +196,7 @@ describe('дата платежа по остатку из 1С', () => {
     }
     const client = new ODataClient({ baseUrl: 'https://x/b/odata/standard.odata', auth: { kind: 'bearer', token: 't' }, fetch })
     expect(await readPaymentDue(client, [G(1), G(2)])).toEqual(new Map([[G(1), '2026-12-30'], [G(2), '2026-12-20']]))
-    expect(asked).toEqual(['Document_РеализацияТоваровУслуг_ЭтапыГрафикаОплаты', 'Document_РеализацияТоваровУслуг', 'Document_ЗаказКлиента_ЭтапыГрафикаОплаты'])
+    expect(asked).toEqual(['Document_РеализацияТоваровУслуг_ЭтапыГрафикаОплаты', 'Document_РеализацияТоваровУслуг', 'Document_РеализацияТоваровУслуг', 'Document_РеализацияТоваровУслуг_Товары', 'Document_РеализацияТоваровУслуг', 'Document_РеализацияТоваровУслуг_Товары', 'Document_РеализацияТоваровУслуг_ЭтапыГрафикаОплаты', 'Document_ЗаказКлиента_ЭтапыГрафикаОплаты'])
     expect(await readPaymentDue(client, [])).toEqual(new Map())
   })
 })

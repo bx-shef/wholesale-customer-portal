@@ -441,6 +441,13 @@ describe('сделка в CRM', () => {
     // Сделка уже не наша — дату не пишем.
     const h = fake([], [], { items: { 40: { originatorId: 'ONE_C' } } })
     expect(await createB24Orders(h.call).setPaymentDue(40, '2026-12-21')).toBe('skip')
+    await createB24Orders(h.call).moveDeal(40, 'C2:NEED', { paymentDue: '2026-12-21' })
+    expect(h.calls.some(c => c.method === 'crm.item.update')).toBe(false)
+    const relinked = fake([], [], { items: { 40: { originatorId: DEAL_ORIGINATOR, originId: 'different-request' } } })
+    const relinkedOrders = createB24Orders(relinked.call)
+    expect(await relinkedOrders.setPaymentDue(40, '2026-12-21', 'original-request')).toBe('skip')
+    await relinkedOrders.moveDeal(40, 'C2:NEED', { paymentDue: '2026-12-21', expectedOriginId: 'original-request' })
+    expect(relinked.calls.some(c => c.method === 'crm.item.update')).toBe(false)
     expect(h.calls.some(x => x.method === 'crm.item.update')).toBe(false)
     // Два поля с одним названием или сбой чтения полей — стадия уходит без них.
     const dup = fake([], [], { fields: { ...DEAL_FIELDS, ufCrm_2: DEAL_FIELDS.ufCrm_1624691505618 } })
@@ -452,6 +459,22 @@ describe('сделка в CRM', () => {
     expect(broken.calls.at(-1)!.params).toEqual({ entityTypeId: 2, id: 40, fields: { stageId: 'C2:REF' } })
   })
 
+  it('повтор даты после потерянного ответа не изменяет сделку повторно', async () => {
+    const f = fake([], [], { items: { 40: { originatorId: DEAL_ORIGINATOR } } })
+    let loseResponse = true
+    const call = async (method: string, params: Record<string, unknown>) => {
+      const result = await f.call(method, params)
+      if (method === 'crm.item.update' && loseResponse) {
+        loseResponse = false
+        throw new Error('response lost')
+      }
+      return result
+    }
+    const b = createB24Orders(call)
+    await expect(b.setPaymentDue(40, '2026-12-21')).rejects.toThrow('response lost')
+    expect(await b.setPaymentDue(40, '2026-12-21')).toBe('written')
+    expect(f.calls.filter(c => c.method === 'crm.item.update')).toHaveLength(1)
+  })
   describe('копия закрытой сделки роботом клиента', () => {
     const rows = [{ PRODUCT_NAME: 'Клипса', QUANTITY: 18, PRICE: 5.616 }]
     // Как сделка 68517 и её копия 68521 на портале клиента 08.12.2026: закрыта 13:37:02, копия 13:37:04.

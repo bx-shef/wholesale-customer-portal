@@ -40,7 +40,7 @@ export const REASON_CANCELLED_IN_1C = 'Отменен менеджером в 1�
 export const DEAL_FIELD_PAYMENT_DUE = 'Дата последнего платежа'
 
 /** Что дописать в сделку вместе со стадией: причину отказа «из 1С» и дату платежа по остатку. */
-export interface DealExtras { cancelledIn1C?: boolean, paymentDue?: string | null }
+export interface DealExtras { cancelledIn1C?: boolean, paymentDue?: string | null, expectedOriginId?: string }
 
 /** Итог разбора копии сделки роботом клиента. */
 export type CopyResult = 'cleared' | 'none' | 'open'
@@ -342,18 +342,27 @@ export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
 
     /** Стадия сделки и, по случаю, причина отказа «из 1С» и дата платежа — одной записью. */
     async moveDeal(dealId: number, stageId: string, extras: DealExtras = {}): Promise<void> {
-      await call('crm.item.update', { entityTypeId: 2, id: dealId, fields: { stageId, ...(await extraFields(extras)) } })
+      if (extras.paymentDue) {
+        const deal = await getDeal(dealId)
+        if (!deal || deal.originatorId !== DEAL_ORIGINATOR || (extras.expectedOriginId !== undefined && deal.originId !== extras.expectedOriginId)) return
+      }
+      const fields = await extraFields(extras)
+      if (extras.paymentDue && !Object.values(fields).includes(extras.paymentDue)) throw new Error('Payment date field unavailable')
+      await call('crm.item.update', { entityTypeId: 2, id: dealId, fields: { stageId, ...fields } })
     },
 
     /**
-     * Дата платежа по остатку в сделку без смены стадии. `written` — записали; `skip` — сделки нет
+     * Дата платежа по остатку в сделку без смены стадии. `written` — дата записана или уже совпадала; `skip` — сделки нет
      * или она уже не наша (метку источника сменили): больше не пишем; `nofield` — поля на портале нет.
      */
-    async setPaymentDue(dealId: number, day: string): Promise<'written' | 'skip' | 'nofield'> {
+    async setPaymentDue(dealId: number, day: string, expectedOriginId?: string): Promise<'written' | 'skip' | 'nofield'> {
       const fields = await extraFields({ paymentDue: day })
       if (!Object.keys(fields).length) return 'nofield'
       const deal = await getDeal(dealId)
-      if (!deal || String(deal.originatorId ?? '') !== DEAL_ORIGINATOR) return 'skip'
+      if (!deal || deal.originatorId !== DEAL_ORIGINATOR || (expectedOriginId !== undefined && deal.originId !== expectedOriginId)) return 'skip'
+      const field = Object.keys(fields)[0]!
+      // Повтор после потерянного ответа не должен снова изменять сделку и запускать её события.
+      if (typeof deal[field] === 'string' && deal[field].slice(0, 10) === day) return 'written'
       await call('crm.item.update', { entityTypeId: 2, id: dealId, fields })
       return 'written'
     },

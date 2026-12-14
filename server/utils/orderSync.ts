@@ -99,7 +99,7 @@ export function errKind(e: unknown): string {
   return `${name}(${why}): ${e.message.replace(/\s+/g, ' ')}`.slice(0, 300)
 }
 
-export async function syncOrders(deps: OrderSyncDeps): Promise<SyncSummary> {
+export async function syncOrders(deps: OrderSyncDeps, options: { deferPaymentDue?: boolean, deferCrmStatus?: boolean } = {}): Promise<SyncSummary> {
   const now = deps.now?.() ?? new Date()
   const iso = now.toISOString()
   const summary: SyncSummary = { resent: 0, ordered: 0, cancelled: 0, reported: 0, failed: 0 }
@@ -201,9 +201,9 @@ export async function syncOrders(deps: OrderSyncDeps): Promise<SyncSummary> {
   }
 
   // 4. Сообщить в сделки то, что ещё не сообщено.
-  summary.reported = await reportToCrm(deps, getStages)
+  if (!options.deferCrmStatus) summary.reported = await reportToCrm(deps, getStages)
   summary.reported += await reportLineChanges(deps)
-  summary.reported += await reportPaymentDue(deps)
+  if (!options.deferPaymentDue) summary.reported += await reportPaymentDue(deps)
   // 5. Копия закрытой сделки роботом клиента — без наших товаров (ТЗ 08.12.2026).
   await clearRobotCopies(deps, now)
   return summary
@@ -220,7 +220,8 @@ export function applyOnecStatuses(rows: OrderStatusRowT[], deps: Pick<OrderSyncD
     deps.orders.setDeliveryConfirmed(order.id, r.deliveryConfirmed === true)
     if (r.lines) applyOnecLines(order, r.lines, deps.orders)
     // Дата платежа — и без смены статуса: 1С ставит её при проведении реализации.
-    if (r.paymentDue) deps.orders.setPaymentDue(order.id, r.paymentDue)
+    if (r.paymentDueUncertain) deps.orders.setPaymentDue(order.id, null)
+    else if (r.paymentDue) deps.orders.setPaymentDue(order.id, r.paymentDue)
     if (!isForward(order.status, r.status)) continue
     deps.orders.applyStatus(order.id, r.status, r.shipmentDate, r.number, iso)
     applied++
@@ -234,7 +235,13 @@ export function applyOnecStatuses(rows: OrderStatusRowT[], deps: Pick<OrderSyncD
  * заказам разом (отличие от заявки клиент и так видит в «Моих заявках»). Дальше — против прошлого.
  */
 export function applyOnecLines(order: OrderRowDb, rows: NonNullable<OrderStatusRowT['lines']>, orders: Pick<OrderStore, 'setOnecLines'>): boolean {
-  const next: OnecLine[] = rows.map(l => ({ guid: l.itemGuid.toLowerCase(), qty: l.qty, price: l.price, total: l.total, cancelled: l.cancelled }))
+  const next: OnecLine[] = rows.map(l => ({
+    guid: l.itemGuid.toLowerCase(), qty: l.qty, price: l.price, total: l.total, cancelled: l.cancelled,
+    ...(l.lineNumber !== undefined ? { lineNumber: l.lineNumber } : {}),
+    ...(l.netTotal !== undefined ? { netTotal: l.netTotal } : {}),
+    ...(l.vatAmount !== undefined ? { vatAmount: l.vatAmount } : {}),
+    ...(l.vatRate !== undefined ? { vatRate: l.vatRate } : {}),
+  }))
   const prev = order.onec_lines ? JSON.parse(order.onec_lines) as OnecLine[] : null
   if (prev && onecLinesKey(prev) === onecLinesKey(next)) return false
   const items = JSON.parse(order.items) as OrderItem[]
@@ -273,7 +280,13 @@ export async function reportToCrm(deps: Pick<OrderSyncDeps, 'orders' | 'b24'>, g
       const target = current && targetStage(all, current.categoryId, status)
       // Отмена из 1С — с причиной «Отменен менеджером в 1С» (ТЗ 08.12.2026): в отчётах клиента
       // отказ без причины не учитывается. Сделку, закрытую раньше менеджером, не трогаем.
-      if (target && shouldMove(current, target)) await deps.b24.moveDeal(row.deal_id!, target.id, { cancelledIn1C: status === 'cancelled' && target.semantics === 'failure' })
+      if (target && shouldMove(current, target)) {
+        const paymentDue = (status === 'shipped' || status === 'delivered') && row.payment_due
+        await deps.b24.moveDeal(row.deal_id!, target.id, {
+          cancelledIn1C: status === 'cancelled' && target.semantics === 'failure',
+          ...(paymentDue ? { paymentDue, expectedOriginId: row.request_id } : {}),
+        })
+      }
       const number = neutralizeBb(row.onec_number ?? '')
       const text = row.crm_status === null
         ? `Заказ в 1С создан: № ${number}. Статус: ${ONEC_STATUS_LABEL[status] ?? status}.`
@@ -298,7 +311,7 @@ export async function reportPaymentDue(deps: Pick<OrderSyncDeps, 'orders' | 'b24
   for (const row of deps.orders.paymentDueBehind()) {
     try {
       // Поля нет — повторим, когда администратор его заведёт; сделка не наша или удалена — больше не пишем.
-      const res = await deps.b24.setPaymentDue(row.deal_id!, row.payment_due!)
+      const res = await deps.b24.setPaymentDue(row.deal_id!, row.payment_due!, row.request_id)
       if (res === 'nofield') continue
       deps.orders.paymentDueReported(row.id, row.payment_due!)
       if (res === 'written') n++

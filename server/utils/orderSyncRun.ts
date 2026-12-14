@@ -1,6 +1,6 @@
 // Запуск синхронизации заявок: один на процесс (расписание и ручной вызов не идут вдвоём).
 import type { OrderRequestT, OrderStatusRowT } from '../../shared/onec/schemas'
-import { applyOnecStatuses, reportToCrm, syncOrders } from './orderSync'
+import { applyOnecStatuses, reportPaymentDue, reportToCrm, syncOrders } from './orderSync'
 import { runFlow, sqliteSyncStore } from './onecSync'
 
 let running: Promise<unknown> | undefined
@@ -18,7 +18,7 @@ export function runOrderSync() {
       schedules: () => cachedSchedules(),
       companyTitle: async (id: number) => (await useAccessDirectory().getCompany(id))?.title ?? null,
     }
-    const summary = await syncOrders(deps)
+    const summary = await syncOrders(deps, { deferPaymentDue: onecOrders, deferCrmStatus: onecOrders })
     if (!onecOrders) return { ...summary, statuses: 0, statusRun: 'skipped' as const }
     // Статусы 1С → база (курсор зависит только от записи в базу), затем сразу — в сделки.
     let applied = 0
@@ -32,7 +32,11 @@ export function runOrderSync() {
       },
     }, sqliteSyncStore(useDb()))
     if (run.status === 'failed') console.error(`[sync:orders] statuses: ${run.error}`)
-    if (applied) summary.reported += await reportToCrm(deps, () => deps.b24.stages())
+    if (run.status === 'done') {
+      // После отказа 1С ранее сохранённая дата может быть устаревшей.
+      summary.reported += await reportToCrm(deps, () => deps.b24.stages())
+      summary.reported += await reportPaymentDue(deps)
+    }
     return { ...summary, statuses: applied, statusRun: run.status }
   })().finally(() => {
     running = undefined

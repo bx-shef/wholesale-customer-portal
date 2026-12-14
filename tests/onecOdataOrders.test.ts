@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { ODataClient } from '../server/services/onecOdata'
 import { addressGuid } from '../server/services/onecOdataClients'
-import { aggregateTrips, CLOSED_SKIP_DAYS, createOdataOrder, orderBody, orderMarker, ORDER_STATE_STATUS, orderStatusOf, orderStatusRow, readDeliveryConfirmed, readOrderStatuses, testOrderGuid } from '../server/services/onecOdataOrders'
+import { aggregateTrips, CLOSED_SKIP_DAYS, createOdataOrder, orderBody, orderMarker, ORDER_STATE_STATUS, orderStatusOf, orderStatusRow, readDeliveryConfirmed, readOrderLines, orderLinesOf, readOrderStatuses, testOrderGuid } from '../server/services/onecOdataOrders'
 import { OrderRequest, OrderStatusRow } from '../shared/onec/schemas'
 
 const G = (n: number) => `00000000-0000-0000-0000-${String(n).padStart(12, '0')}`
@@ -155,6 +155,33 @@ describe('заказ по OData: запись', () => {
   })
 })
 
+describe('суммы строк 1С с налогом и скидкой', () => {
+  const line = { Ref_Key: G(77), LineNumber: '1', Номенклатура_Key: G(10), Количество: 6, Цена: 10.15, Сумма: 56.04, СуммаНДС: 11.21, СуммаСНДС: 67.25, СтавкаНДС_Key: G(90), Отменено: false }
+
+  it('читает сумму документа и точную ставку строки, не пересчитывая скидку по цене', async () => {
+    const t = onec({ extra: { Document_ЗаказКлиента_Товары: [line], Catalog_СтавкиНДС: [{ Ref_Key: G(90), Ставка: 20, Description: '20%' }] } })
+    const rows = await readOrderLines(t.client, [G(77)])
+    expect(orderLinesOf(rows.get(G(77))!)).toEqual([{ itemGuid: G(10), lineNumber: '1', qty: 6, price: 10.15, netTotal: 56.04, vatAmount: 11.21, total: 67.25, vatRate: 20, cancelled: false }])
+  })
+
+  it('при недоступном справочнике не подменяет неизвестный налог нулём', async () => {
+    const t = onec({ extra: { Document_ЗаказКлиента_Товары: [line] }, fail: ['Catalog_СтавкиНДС'] })
+    const rows = await readOrderLines(t.client, [G(77)])
+    expect(orderLinesOf(rows.get(G(77))!)[0]).toMatchObject({ netTotal: 56.04, vatAmount: 11.21, total: 67.25 })
+    expect(orderLinesOf(rows.get(G(77))!)[0]).not.toHaveProperty('vatRate')
+  })
+
+  it('при отсутствии дополнительного поля сохраняет совместимость прежнего состава', async () => {
+    const fetch: typeof globalThis.fetch = async (input) => {
+      const url = decodeURIComponent(String(input))
+      if (url.includes('СтавкаНДС_Key')) return Response.json({ 'odata.error': { message: { value: 'Сегмент пути СтавкаНДС_Key не найден!' } } }, { status: 400 })
+      return Response.json({ value: [{ Ref_Key: G(77), LineNumber: '1', Номенклатура_Key: G(10), Количество: 6, Цена: 10.15, СуммаСНДС: 67.25, Отменено: false }] })
+    }
+    const client = new ODataClient({ baseUrl: 'https://x/b/odata/standard.odata', auth: { kind: 'bearer', token: 't' }, fetch })
+    const rows = await readOrderLines(client, [G(77)])
+    expect(orderLinesOf(rows.get(G(77))!)).toEqual([{ itemGuid: G(10), lineNumber: '1', qty: 6, price: 10.15, total: 67.25, cancelled: false }])
+  })
+})
 describe('заказ по OData: статусы', () => {
   it('статус по документу', () => {
     expect(orderStatusOf({ Ref_Key: 'x', DeletionMark: true, Posted: true, Статус: 'Закрыт' })).toBe('cancelled')
@@ -191,7 +218,7 @@ describe('заказ по OData: статусы', () => {
     const doc = { Ref_Key: G(77), Number: 'ЗК-1', НомерПоДаннымКлиента: 'ЛК-55', DataVersion: 'v1', Posted: true, Статус: 'КОбеспечению' }
     const t = onec({ existing: [doc], extra: { InformationRegister_СостоянияЗаказовКлиентов: [{ Заказ: G(77).toUpperCase(), Состояние: 'ОжидаетсяОплатаПослеОтгрузки' }] } })
     const rows = await readOrderStatuses(t.client, new Date('2026-10-21T09:00:00Z'))
-    expect(rows).toEqual([{ row: expect.objectContaining({ status: 'shipped' }), version: 'v1|shipped||0' }])
+    expect(rows).toEqual([{ row: expect.objectContaining({ status: 'shipped' }), version: 'v1|shipped||0|due-uncertain' }])
     // «К выполнению» — сверка доставки берёт уже прочитанное состояние.
     const w = onec({ existing: [{ ...doc, Статус: 'КОтгрузке' }], extra: { InformationRegister_СостоянияЗаказовКлиентов: [{ Заказ: G(77), Состояние: 'ГотовКОтгрузке' }] } })
     await readOrderStatuses(w.client, new Date('2026-10-21T09:00:00Z'))
@@ -333,7 +360,7 @@ describe('статусы по 1С: задание на перевозку и о�
 
   it('«Отправлено» — shipped, дата отгрузки — дата задания; «Закрыто» — delivered', async () => {
     const sent = await run(doc, chain({ Статус: 'Отправлено' }))
-    expect(sent[0]).toEqual({ row: expect.objectContaining({ status: 'shipped', shipmentDate: '2026-10-27' }), version: 'v1|shipped|2026-10-27|0' })
+    expect(sent[0]).toEqual({ row: expect.objectContaining({ status: 'shipped', shipmentDate: '2026-10-27' }), version: 'v1|shipped|2026-10-27|0|due-uncertain' })
     const closed = await run(doc, chain({ Статус: 'Закрыто' }))
     expect(closed[0]!.row).toMatchObject({ status: 'delivered', shipmentDate: '2026-10-27' })
     // Смена статуса задания меняет версию при той же версии заказа.
@@ -377,20 +404,42 @@ describe('статусы по 1С: задание на перевозку и о�
     const old = onec({ existing: [{ ...doc, Статус: 'Закрыт', Date: '2026-09-15T00:00:00' }], extra: { ...lines, ...chain({ Статус: 'Закрыто' }) } })
     const r = await readOrderStatuses(old.client, new Date('2026-10-21T09:00:00Z'))
     expect(r[0]!.row.status).toBe('shipped')
-    expect(old.calls.filter(c => c.url.includes('РасходныйОрдер') || c.url.includes('_Товары'))).toHaveLength(0)
+    expect(old.calls.filter(c => c.url.includes('РасходныйОрдер') || c.url.includes('Document_ЗаказКлиента_Товары'))).toHaveLength(0)
     const fresh = onec({ existing: [{ ...doc, Статус: 'Закрыт', Date: '2026-10-01T00:00:00' }], extra: { ...lines } })
     expect((await readOrderStatuses(fresh.client, new Date('2026-10-21T09:00:00Z')))[0]!.row.status).toBe('cancelled')
   })
 
+  it('при ошибке графика оплаты статус отмечает дату как недостоверную', async () => {
+    const t = onec({
+      existing: [{ ...doc, Статус: 'Закрыт' }],
+      fail: ['Document_РеализацияТоваровУслуг_ЭтапыГрафикаОплаты'],
+    })
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const rows = await readOrderStatuses(t.client, new Date('2026-10-21T09:00:00Z'))
+      expect(rows[0]!.row.paymentDueUncertain).toBe(true)
+      expect(rows[0]!.version).toContain('due-uncertain')
+    }
+    finally {
+      warn.mockRestore()
+    }
+  })
   it('состав заказа (2797): строки 1С в статусе, версия меняется от правки строк', async () => {
     const lines = (qty: number) => ({ Document_ЗаказКлиента_Товары: [{ Ref_Key: G(77), LineNumber: '1', Номенклатура_Key: G(10), Количество: qty, Цена: 12.5, СуммаСНДС: 15 * qty, Отменено: false }] })
     const a = (await run(doc, lines(3)))[0]!
-    expect(a.row.lines).toEqual([{ itemGuid: G(10), qty: 3, price: 12.5, total: 45, cancelled: false }])
+    expect(a.row.lines).toEqual([{ itemGuid: G(10), qty: 3, price: 12.5, total: 45, cancelled: false, lineNumber: '1' }])
     const b = (await run(doc, lines(2)))[0]!
     expect(b.version).not.toBe(a.version)
     expect((await run(doc, lines(3)))[0]!.version).toBe(a.version)
   })
 
+  it('версия статуса меняется при изменении только суммы строки', async () => {
+    const lines = (total: number) => ({ Document_ЗаказКлиента_Товары: [{ Ref_Key: G(77), LineNumber: '1', Номенклатура_Key: G(10), Количество: 3, Цена: 12.5, СуммаСНДС: total, Отменено: false }] })
+    const before = (await run(doc, lines(45)))[0]!
+    const after = (await run(doc, lines(46)))[0]!
+    expect(after.row.lines![0]!.total).toBe(46)
+    expect(after.version).not.toBe(before.version)
+  })
   it('закрыт и все строки отменены — cancelled; не все или не закрыт — нет', async () => {
     const lines = (...off: boolean[]) => ({ Document_ЗаказКлиента_Товары: off.map(o => ({ Ref_Key: G(77), Отменено: o })) })
     const closed = { ...doc, Статус: 'Закрыт' }

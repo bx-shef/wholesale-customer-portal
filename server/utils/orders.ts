@@ -349,8 +349,8 @@ export function createOrderStore(db: DatabaseSync) {
     pendingLineNotes(limit = 50): OrderRowDb[] { return lineNotes.all(limit) as unknown as OrderRowDb[] },
     /** Заметка написана; изменилась за это время — остаётся до следующего круга. */
     lineNoteReported(id: number, note: string) { clearNote.run(id, note) },
-    /** Дата платежа по остатку из 1С; `null` из 1С прежнюю не стирает — вызывающий не зовёт с null. */
-    setPaymentDue(id: number, day: string) { setDue.run(day, id, day) },
+    /** Дата платежа по остатку; null снимает только ожидающую отправку, не изменяя CRM. */
+    setPaymentDue(id: number, day: string | null) { setDue.run(day, id, day) },
     /** Отгруженные и доставленные, чья дата платежа ещё не в сделке. */
     paymentDueBehind(limit = 50): OrderRowDb[] { return dueBehind.all(limit) as unknown as OrderRowDb[] },
     paymentDueReported(id: number, day: string) { dueReported.run(day, id) },
