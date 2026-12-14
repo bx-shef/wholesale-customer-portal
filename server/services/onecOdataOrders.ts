@@ -434,7 +434,8 @@ export async function readOrderStatuses(client: ODataClient, now: Date): Promise
   // Дата платежа по остатку — только отгруженным и доставленным (ТЗ: «при переходе на Отгружен»):
   // у реализации её считает 1С при проведении. Сбой — без даты, статусы идут.
   let due = new Map<string, string | null>()
-  const shippedKeys = live.filter((d) => {
+  const shippedKeys = docs.filter((d) => {
+    if (d.DeletionMark || !d.Posted) return false
     if (cancelled.has(keyOf(d))) return false
     const st = orderStatusOf(d, states?.get(keyOf(d)), { trip: shipping.trips.get(keyOf(d)) })
     return st === 'shipped' || st === 'delivered'
@@ -596,7 +597,7 @@ export async function readPaymentDue(client: ODataClient, orders: string[]): Pro
       && /Сегмент пути (ЗаказКлиента|ЗаказКлиента_Type|Document_РеализацияТоваровУслуг_Товары) не найден/i.test(error.message)
     if (!missing) throw error
     console.warn('[orders:odata] payment date: header fallback unavailable in this publication')
-    for (const order of orders) uncertain.add(order.toLowerCase())
+    for (const order of orders) if (!out.has(order.toLowerCase())) uncertain.add(order.toLowerCase())
     for (const order of uncertain) out.set(order, null)
   }
 
