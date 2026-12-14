@@ -477,8 +477,8 @@ export async function readOrderStatuses(client: ODataClient, now: Date): Promise
     }
     else if (shipped.has(k)) row.paymentDueUncertain = true
     const own = lines?.get(k)
-    if (own?.length) row.lines = orderLinesOf(cashReceipts.has(k) ? own.map(item => soldByReceipt(item) ? { ...item, Отменено: false } : item) : own)
-    const linesKey = row.lines ? createHash('sha1').update(row.lines.map(l => `${l.itemGuid}:${l.qty}:${l.price}:${l.total}:${l.cancelled ? 1 : 0}:${l.lineNumber ?? ''}:${l.netTotal ?? ''}:${l.vatAmount ?? ''}:${l.vatRate ?? ''}`).join('|')).digest('hex').slice(0, 12) : ''
+    if (own?.length) row.lines = orderLinesOf(cashReceipts.has(k) ? own.map(item => soldByReceipt(item) ? { ...item, Отменено: false, soldByCashReceipt: true } : item) : own)
+    const linesKey = row.lines ? createHash('sha1').update(row.lines.map(l => `${l.itemGuid}:${l.qty}:${l.price}:${l.total}:${l.cancelled ? 1 : 0}:${l.lineNumber ?? ''}:${l.netTotal ?? ''}:${l.vatAmount ?? ''}:${l.vatRate ?? ''}:${l.soldByCashReceipt ? 1 : 0}`).join('|')).digest('hex').slice(0, 12) : ''
     // Без DataVersion — пустая версия: такой заказ считается изменённым на каждом прогоне.
     // Подтверждение доставки и задание (статус, дата) — в версии через статус и дату отгрузки:
     // меняются по другим документам, а не по заказу.
@@ -658,6 +658,7 @@ export interface OrderLineRow {
   СуммаСНДС?: number
   СтавкаНДС_Key?: string
   vatRate?: number
+  soldByCashReceipt?: boolean
   ПричинаОтмены_Key?: string
   Отменено?: boolean
 }
@@ -729,6 +730,7 @@ export function orderLinesOf(rows: OrderLineRow[]): NonNullable<OrderStatusRowT[
     return [{
       itemGuid: guid, qty: Math.max(0, Number(row.Количество) || 0), price: money(row.Цена),
       total: money(row.СуммаСНДС), cancelled: row.Отменено === true,
+      ...(row.soldByCashReceipt ? { soldByCashReceipt: true } : {}),
       ...(number ? { lineNumber: number } : {}),
       ...(knownMoney(row.Сумма) ? { netTotal: money(row.Сумма) } : {}),
       ...(knownMoney(row.СуммаНДС) ? { vatAmount: money(row.СуммаНДС) } : {}),

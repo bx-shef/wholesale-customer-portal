@@ -26,6 +26,7 @@ interface Order {
   trip: { plannedStart: string, status: 'forming' | 'loading' | 'sent' | 'closed' } | null
   items: { guid: string, name: string, sku: string, qty: number, unit: string, price: number, vatRate: number }[]
   /** Состав после правок менеджера в 1С (2797); `null` — без изменений, показываем заявку. */
+  soldByCashReceipt: boolean
   lines: { guid: string, name: string, sku: string, unit: string, qty: number, price: number, total: number, change: 'same' | 'qty' | 'price' | 'qty_price' | 'added' | 'removed', wasQty: number | null, wasPrice: number | null }[] | null
 }
 /** Позиций в заказе: после правок менеджера — без снятых. */
@@ -94,7 +95,7 @@ const date = (iso: string) => new Date(iso).toLocaleDateString('ru-RU', { timeZo
               <p class="font-semibold min-w-0 break-words">
                 Заявка №{{ o.id }} от {{ date(o.createdAt) }}
               </p>
-              <B24Badge :color="orderStatus(o.status).color" :label="orderStatus(o.status).label" />
+              <B24Badge :color="orderStatus(o.status).color" :label="o.soldByCashReceipt ? 'Выполнена (чек ККМ)' : orderStatus(o.status).label" />
             </div>
             <p class="text-sm">
               {{ positions(o) }} {{ plural(positions(o), 'позиция', 'позиции', 'позиций') }} на сумму <b class="whitespace-nowrap">{{ formatMoney(o.total, o.currency) }}</b>

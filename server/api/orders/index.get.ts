@@ -23,7 +23,7 @@ export default defineEventHandler(async (event) => {
     const days = schedules?.map(s => ({ ...s, cutoffDaysBefore: 0, cutoffMinutes: 1439 }))
     const slot = deliveryConfirmed && days ? nextDelivery(days, [cityInText(days, o.address)], now) : null
     // Клиенту — дата и статус рейса, без машины и номера задания: это внутреннее у поставщика.
-    return { ...o, total: changed && onecTotal !== null ? onecTotal : o.total, lines: changed ? lines : null, trip: trip ? { plannedStart: trip.plannedStart, status: trip.status } : null, confirmedDate: slot?.date ?? null }
+    return { ...o, soldByCashReceipt: o.status === 'delivered' && !!onecLines?.some(l => l.soldByCashReceipt), total: changed && onecTotal !== null ? onecTotal : o.total, lines: changed ? lines : null, trip: trip ? { plannedStart: trip.plannedStart, status: trip.status } : null, confirmedDate: slot?.date ?? null }
   })
   return { items, ...pageInfo }
 })

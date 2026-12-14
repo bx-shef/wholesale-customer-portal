@@ -11,6 +11,7 @@ export interface OnecLine {
   price: number
   total: number
   cancelled: boolean
+  soldByCashReceipt?: boolean
   lineNumber?: string
   netTotal?: number
   vatAmount?: number
@@ -93,7 +94,7 @@ export function hasLineChanges(lines: ShownLine[]): boolean {
 
 /** Отпечаток строк 1С: меняется только при изменении состава, количества, цены, суммы или отмены. */
 export function onecLinesKey(lines: OnecLine[]): string {
-  return [...lines].map(l => `${l.guid.toLowerCase()}:${l.qty}:${l.price}:${l.total}:${l.cancelled ? 1 : 0}:${l.lineNumber ?? ""}:${l.netTotal ?? ""}:${l.vatAmount ?? ""}:${l.vatRate ?? ""}`).sort().join('|')
+  return [...lines].map(l => `${l.guid.toLowerCase()}:${l.qty}:${l.price}:${l.total}:${l.cancelled ? 1 : 0}:${l.lineNumber ?? ""}:${l.netTotal ?? ""}:${l.vatAmount ?? ""}:${l.vatRate ?? ""}:${l.soldByCashReceipt ? 1 : 0}`).sort().join('|')
 }
 
 const fmt = (n: number) => String(n).replace('.', ',')
