@@ -342,6 +342,10 @@ export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
 
     /** Стадия сделки и, по случаю, причина отказа «из 1С» и дата платежа — одной записью. */
     async moveDeal(dealId: number, stageId: string, extras: DealExtras = {}): Promise<void> {
+      if (extras.paymentDue) {
+        const deal = await getDeal(dealId)
+        if (!deal || deal.originatorId !== DEAL_ORIGINATOR) return
+      }
       await call('crm.item.update', { entityTypeId: 2, id: dealId, fields: { stageId, ...(await extraFields(extras)) } })
     },
 

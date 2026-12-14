@@ -441,6 +441,8 @@ describe('сделка в CRM', () => {
     // Сделка уже не наша — дату не пишем.
     const h = fake([], [], { items: { 40: { originatorId: 'ONE_C' } } })
     expect(await createB24Orders(h.call).setPaymentDue(40, '2026-12-21')).toBe('skip')
+    await createB24Orders(h.call).moveDeal(40, 'C2:NEED', { paymentDue: '2026-12-21' })
+    expect(h.calls.some(c => c.method === 'crm.item.update')).toBe(false)
     expect(h.calls.some(x => x.method === 'crm.item.update')).toBe(false)
     // Два поля с одним названием или сбой чтения полей — стадия уходит без них.
     const dup = fake([], [], { fields: { ...DEAL_FIELDS, ufCrm_2: DEAL_FIELDS.ufCrm_1624691505618 } })
