@@ -381,7 +381,7 @@ describe('синхронизация заявок', () => {
       try {
         const result = await runOrderSync()
         expect(result.statusRun).toBe('done')
-        expect(deps.b24.setPaymentDue).toHaveBeenCalledWith(501, '2027-01-15')
+        expect(deps.b24.setPaymentDue).toHaveBeenCalledWith(501, '2027-01-15', expect.any(String))
         expect(deps.orders.byId(id)!.payment_due_crm).toBe('2027-01-15')
       }
       finally {
@@ -425,7 +425,7 @@ describe('синхронизация заявок', () => {
       expect(deps.b24.setPaymentDue).not.toHaveBeenCalled()
       applyOnecStatuses([status('delivered', { paymentDue: '2027-01-15' })], deps)
       expect(await reportPaymentDue(deps)).toBe(1)
-      expect(deps.b24.setPaymentDue).toHaveBeenCalledWith(501, '2027-01-15')
+      expect(deps.b24.setPaymentDue).toHaveBeenCalledWith(501, '2027-01-15', expect.any(String))
     })
     it('дата платежа из 1С → сделке, только отгруженной; поменялась — перепишем; сбой — повтор', async () => {
       const id = await confirmed()
@@ -437,7 +437,7 @@ describe('синхронизация заявок', () => {
       deps.b24.setPaymentDue.mockRejectedValueOnce(new Error('503'))
       expect(await reportPaymentDue(deps)).toBe(0)
       expect(await reportPaymentDue(deps)).toBe(1)
-      expect(deps.b24.setPaymentDue).toHaveBeenLastCalledWith(501, '2026-12-21')
+      expect(deps.b24.setPaymentDue).toHaveBeenLastCalledWith(501, '2026-12-21', expect.any(String))
       expect(await reportPaymentDue(deps)).toBe(0)
       // Без даты в строке 1С прежняя не стирается; новая — уходит снова.
       applyOnecStatuses([status('shipped')], deps)

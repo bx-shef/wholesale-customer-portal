@@ -284,7 +284,7 @@ export async function reportToCrm(deps: Pick<OrderSyncDeps, 'orders' | 'b24'>, g
         const paymentDue = (status === 'shipped' || status === 'delivered') && row.payment_due
         await deps.b24.moveDeal(row.deal_id!, target.id, {
           cancelledIn1C: status === 'cancelled' && target.semantics === 'failure',
-          ...(paymentDue ? { paymentDue } : {}),
+          ...(paymentDue ? { paymentDue, expectedOriginId: row.request_id } : {}),
         })
       }
       const number = neutralizeBb(row.onec_number ?? '')
@@ -311,7 +311,7 @@ export async function reportPaymentDue(deps: Pick<OrderSyncDeps, 'orders' | 'b24
   for (const row of deps.orders.paymentDueBehind()) {
     try {
       // Поля нет — повторим, когда администратор его заведёт; сделка не наша или удалена — больше не пишем.
-      const res = await deps.b24.setPaymentDue(row.deal_id!, row.payment_due!)
+      const res = await deps.b24.setPaymentDue(row.deal_id!, row.payment_due!, row.request_id)
       if (res === 'nofield') continue
       deps.orders.paymentDueReported(row.id, row.payment_due!)
       if (res === 'written') n++
