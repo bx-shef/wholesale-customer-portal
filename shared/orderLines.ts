@@ -5,7 +5,17 @@
  */
 
 /** Строка заказа 1С: цена без НДС, итог строки с НДС — как в документе. Отменённая — `cancelled`. */
-export interface OnecLine { guid: string, qty: number, price: number, total: number, cancelled: boolean }
+export interface OnecLine {
+  guid: string
+  qty: number
+  price: number
+  total: number
+  cancelled: boolean
+  lineNumber?: string
+  netTotal?: number
+  vatAmount?: number
+  vatRate?: number
+}
 
 /** Строка заявки ЛК — то, что клиент отправил (цена без НДС). */
 export interface RequestLine { guid: string, name: string, sku: string, unit: string, qty: number, price: number, vatRate?: number }
@@ -83,7 +93,7 @@ export function hasLineChanges(lines: ShownLine[]): boolean {
 
 /** Отпечаток строк 1С: меняется только при изменении состава, количества, цены, суммы или отмены. */
 export function onecLinesKey(lines: OnecLine[]): string {
-  return [...lines].map(l => `${l.guid.toLowerCase()}:${l.qty}:${l.price}:${l.total}:${l.cancelled ? 1 : 0}`).sort().join('|')
+  return [...lines].map(l => `${l.guid.toLowerCase()}:${l.qty}:${l.price}:${l.total}:${l.cancelled ? 1 : 0}:${l.lineNumber ?? ""}:${l.netTotal ?? ""}:${l.vatAmount ?? ""}:${l.vatRate ?? ""}`).sort().join('|')
 }
 
 const fmt = (n: number) => String(n).replace('.', ',')
@@ -102,8 +112,8 @@ export function lineChangesNote(items: RequestLine[], before: OnecLine[] | null,
     const n = next.get(k)
     const name = names.get(k) ?? 'товар'
     if (!n) parts.push(`${name} — снят`)
-    else if (!eq(n.qty, p.qty) || !eq(n.price, p.price)) {
-      const bits = [!eq(n.qty, p.qty) ? `кол-во ${fmt(p.qty)} → ${fmt(n.qty)}` : '', !eq(n.price, p.price) ? `цена ${fmt(p.price)} → ${fmt(n.price)}` : ''].filter(Boolean)
+    else if (!eq(n.qty, p.qty) || !eq(n.price, p.price) || (before !== null && !eq(n.total, p.total))) {
+      const bits = [!eq(n.qty, p.qty) ? `кол-во ${fmt(p.qty)} → ${fmt(n.qty)}` : '', !eq(n.price, p.price) ? `цена ${fmt(p.price)} → ${fmt(n.price)}` : '', before !== null && !eq(n.total, p.total) ? `сумма с НДС ${fmt(p.total)} → ${fmt(n.total)}` : ''].filter(Boolean)
       parts.push(`${name}: ${bits.join(', ')}`)
     }
   }

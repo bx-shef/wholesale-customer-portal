@@ -24,6 +24,7 @@ vi.mock('../server/utils/onecSync', () => ({
 describe('запуск обмена заказов', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    mocks.runFlow.mockReset()
     vi.stubGlobal('onecUnsupportedFlows', () => [])
     vi.stubGlobal('useOrderStore', () => ({}))
     vi.stubGlobal('useClientStore', () => ({}))
@@ -68,45 +69,35 @@ describe('запуск обмена заказов', () => {
     expect(result.statusRun).toBe('skipped')
   })
 
-  it('при ошибке создания клиента 1С всё равно отправляет сохранённые даты', async () => {
+  it('не отправляет сохранённую дату, если клиент 1С недоступен', async () => {
     vi.stubGlobal('useOnec', () => { throw new Error('client unavailable') })
     await expect(runOrderSync()).rejects.toThrow('client unavailable')
-    expect(mocks.reportPaymentDue).toHaveBeenCalledOnce()
-  })
-  it('сохраняет ошибку запуска потока при одновременном сбое очереди дат', async () => {
-    mocks.runFlow.mockRejectedValue(new Error('flow unavailable'))
-    mocks.reportPaymentDue.mockRejectedValue(new TypeError('queue unavailable'))
-    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
-    await expect(runOrderSync()).rejects.toThrow('flow unavailable')
-    expect(log).toHaveBeenCalledWith('[sync:orders] payment date queue: TypeError')
-    log.mockRestore()
+    expect(mocks.reportPaymentDue).not.toHaveBeenCalled()
   })
 
-  it('журналирует сбой чтения 1С перед ошибкой очереди дат', async () => {
-    mocks.runFlow.mockResolvedValue({ status: 'failed', error: '1C unavailable' })
-    mocks.reportPaymentDue.mockRejectedValue(new Error('queue unavailable'))
-    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
-    await expect(runOrderSync()).rejects.toThrow('queue unavailable')
-    expect(log).toHaveBeenCalledWith('[sync:orders] statuses: 1C unavailable')
-    log.mockRestore()
+  it('не отправляет сохранённую дату при исключении потока 1С', async () => {
+    mocks.runFlow.mockRejectedValue(new Error('database unavailable'))
+    await expect(runOrderSync()).rejects.toThrow('database unavailable')
+    expect(mocks.reportPaymentDue).not.toHaveBeenCalled()
+    expect(mocks.reportToCrm).not.toHaveBeenCalled()
   })
+
+  it('не отправляет сохранённую дату при ошибке чтения статусов', async () => {
+    mocks.runFlow.mockResolvedValue({ status: 'failed', error: 'unavailable' })
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      expect(await runOrderSync()).toMatchObject({ statusRun: 'failed' })
+      expect(mocks.reportPaymentDue).not.toHaveBeenCalled()
+      expect(mocks.reportToCrm).not.toHaveBeenCalled()
+    }
+    finally {
+      log.mockRestore()
+    }
+  })
+
   it('сообщает об ошибке очереди дат после успешного чтения 1С', async () => {
     mocks.runFlow.mockResolvedValue({ status: 'done' })
     mocks.reportPaymentDue.mockRejectedValue(new Error('queue unavailable'))
     await expect(runOrderSync()).rejects.toThrow('queue unavailable')
-  })
-  it('при исключении запуска потока всё равно отправляет сохранённые даты', async () => {
-    mocks.runFlow.mockRejectedValue(new Error('database unavailable'))
-    await expect(runOrderSync()).rejects.toThrow('database unavailable')
-    expect(mocks.reportPaymentDue).toHaveBeenCalledOnce()
-    expect(mocks.reportToCrm).not.toHaveBeenCalled()
-  })
-  it('при сбое чтения статусов повторяет ранее сохранённую дату', async () => {
-    mocks.runFlow.mockResolvedValue({ status: 'failed', error: 'unavailable' })
-    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
-    await runOrderSync()
-    expect(mocks.reportPaymentDue).toHaveBeenCalledOnce()
-    expect(mocks.reportToCrm).not.toHaveBeenCalled()
-    log.mockRestore()
   })
 })

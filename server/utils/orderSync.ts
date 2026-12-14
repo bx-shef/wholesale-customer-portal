@@ -220,7 +220,8 @@ export function applyOnecStatuses(rows: OrderStatusRowT[], deps: Pick<OrderSyncD
     deps.orders.setDeliveryConfirmed(order.id, r.deliveryConfirmed === true)
     if (r.lines) applyOnecLines(order, r.lines, deps.orders)
     // Дата платежа — и без смены статуса: 1С ставит её при проведении реализации.
-    if (r.paymentDue) deps.orders.setPaymentDue(order.id, r.paymentDue)
+    if (r.paymentDueUncertain) deps.orders.setPaymentDue(order.id, null)
+    else if (r.paymentDue) deps.orders.setPaymentDue(order.id, r.paymentDue)
     if (!isForward(order.status, r.status)) continue
     deps.orders.applyStatus(order.id, r.status, r.shipmentDate, r.number, iso)
     applied++
@@ -234,7 +235,13 @@ export function applyOnecStatuses(rows: OrderStatusRowT[], deps: Pick<OrderSyncD
  * заказам разом (отличие от заявки клиент и так видит в «Моих заявках»). Дальше — против прошлого.
  */
 export function applyOnecLines(order: OrderRowDb, rows: NonNullable<OrderStatusRowT['lines']>, orders: Pick<OrderStore, 'setOnecLines'>): boolean {
-  const next: OnecLine[] = rows.map(l => ({ guid: l.itemGuid.toLowerCase(), qty: l.qty, price: l.price, total: l.total, cancelled: l.cancelled }))
+  const next: OnecLine[] = rows.map(l => ({
+    guid: l.itemGuid.toLowerCase(), qty: l.qty, price: l.price, total: l.total, cancelled: l.cancelled,
+    ...(l.lineNumber !== undefined ? { lineNumber: l.lineNumber } : {}),
+    ...(l.netTotal !== undefined ? { netTotal: l.netTotal } : {}),
+    ...(l.vatAmount !== undefined ? { vatAmount: l.vatAmount } : {}),
+    ...(l.vatRate !== undefined ? { vatRate: l.vatRate } : {}),
+  }))
   const prev = order.onec_lines ? JSON.parse(order.onec_lines) as OnecLine[] : null
   if (prev && onecLinesKey(prev) === onecLinesKey(next)) return false
   const items = JSON.parse(order.items) as OrderItem[]

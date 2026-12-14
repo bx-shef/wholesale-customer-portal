@@ -415,6 +415,18 @@ describe('синхронизация заявок', () => {
         vi.unstubAllGlobals()
       }
     })
+    it('не отправляет прежнюю дату при неоднозначной реализации, затем передаёт уточнённую', async () => {
+      const id = await confirmed()
+      applyOnecStatuses([status('delivered', { paymentDue: '2027-01-10' })], deps)
+      expect(deps.orders.byId(id)!.payment_due).toBe('2027-01-10')
+      applyOnecStatuses([status('delivered', { paymentDueUncertain: true })], deps)
+      expect(deps.orders.byId(id)!.payment_due).toBeNull()
+      expect(await reportPaymentDue(deps)).toBe(0)
+      expect(deps.b24.setPaymentDue).not.toHaveBeenCalled()
+      applyOnecStatuses([status('delivered', { paymentDue: '2027-01-15' })], deps)
+      expect(await reportPaymentDue(deps)).toBe(1)
+      expect(deps.b24.setPaymentDue).toHaveBeenCalledWith(501, '2027-01-15')
+    })
     it('дата платежа из 1С → сделке, только отгруженной; поменялась — перепишем; сбой — повтор', async () => {
       const id = await confirmed()
       // Подтверждена, дата уже есть — рано: в сделку только при «В пути» и дальше.
