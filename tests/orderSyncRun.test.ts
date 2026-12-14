@@ -45,9 +45,9 @@ describe('запуск обмена заказов', () => {
       return { status: 'done' }
     })
     const result = await runOrderSync()
-    expect(result).toMatchObject({ reported: 1, statuses: 0 })
+    expect(result).toMatchObject({ reported: 2, statuses: 0 })
     expect(mocks.reportPaymentDue).toHaveBeenCalledOnce()
-    expect(mocks.reportToCrm).not.toHaveBeenCalled()
+    expect(mocks.reportToCrm).toHaveBeenCalledOnce()
     expect(mocks.applyOnecStatuses.mock.invocationCallOrder[0]).toBeLessThan(mocks.reportPaymentDue.mock.invocationCallOrder[0]!)
   })
 
@@ -64,7 +64,7 @@ describe('запуск обмена заказов', () => {
   it('без обмена заказов 1С не откладывает передачу даты', async () => {
     vi.stubGlobal('onecUnsupportedFlows', () => ['orders'])
     const result = await runOrderSync()
-    expect(mocks.syncOrders).toHaveBeenCalledWith(expect.anything(), { deferPaymentDue: false })
+    expect(mocks.syncOrders).toHaveBeenCalledWith(expect.anything(), { deferPaymentDue: false, deferCrmStatus: false })
     expect(mocks.runFlow).not.toHaveBeenCalled()
     expect(result.statusRun).toBe('skipped')
   })

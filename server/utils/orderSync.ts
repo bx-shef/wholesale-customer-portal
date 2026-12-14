@@ -99,7 +99,7 @@ export function errKind(e: unknown): string {
   return `${name}(${why}): ${e.message.replace(/\s+/g, ' ')}`.slice(0, 300)
 }
 
-export async function syncOrders(deps: OrderSyncDeps, options: { deferPaymentDue?: boolean } = {}): Promise<SyncSummary> {
+export async function syncOrders(deps: OrderSyncDeps, options: { deferPaymentDue?: boolean, deferCrmStatus?: boolean } = {}): Promise<SyncSummary> {
   const now = deps.now?.() ?? new Date()
   const iso = now.toISOString()
   const summary: SyncSummary = { resent: 0, ordered: 0, cancelled: 0, reported: 0, failed: 0 }
@@ -201,7 +201,7 @@ export async function syncOrders(deps: OrderSyncDeps, options: { deferPaymentDue
   }
 
   // 4. Сообщить в сделки то, что ещё не сообщено.
-  summary.reported = await reportToCrm(deps, getStages)
+  if (!options.deferCrmStatus) summary.reported = await reportToCrm(deps, getStages)
   summary.reported += await reportLineChanges(deps)
   if (!options.deferPaymentDue) summary.reported += await reportPaymentDue(deps)
   // 5. Копия закрытой сделки роботом клиента — без наших товаров (ТЗ 08.12.2026).
@@ -280,7 +280,13 @@ export async function reportToCrm(deps: Pick<OrderSyncDeps, 'orders' | 'b24'>, g
       const target = current && targetStage(all, current.categoryId, status)
       // Отмена из 1С — с причиной «Отменен менеджером в 1С» (ТЗ 08.12.2026): в отчётах клиента
       // отказ без причины не учитывается. Сделку, закрытую раньше менеджером, не трогаем.
-      if (target && shouldMove(current, target)) await deps.b24.moveDeal(row.deal_id!, target.id, { cancelledIn1C: status === 'cancelled' && target.semantics === 'failure' })
+      if (target && shouldMove(current, target)) {
+        const paymentDue = (status === 'shipped' || status === 'delivered') && row.payment_due
+        await deps.b24.moveDeal(row.deal_id!, target.id, {
+          cancelledIn1C: status === 'cancelled' && target.semantics === 'failure',
+          ...(paymentDue ? { paymentDue } : {}),
+        })
+      }
       const number = neutralizeBb(row.onec_number ?? '')
       const text = row.crm_status === null
         ? `Заказ в 1С создан: № ${number}. Статус: ${ONEC_STATUS_LABEL[status] ?? status}.`
