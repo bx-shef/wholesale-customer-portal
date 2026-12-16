@@ -5,6 +5,14 @@ import { runFlow, sqliteSyncStore } from './onecSync'
 import { deliverPendingDealCommentsBatch, syncDealRowsBatch } from './dealRowSync'
 
 let running: Promise<unknown> | undefined
+let commentWorker: Promise<void> | undefined
+
+function wakeCommentWorker(db: ReturnType<typeof useDb>, api: ReturnType<typeof useB24Orders>) {
+  if (commentWorker) return
+  commentWorker = deliverPendingDealCommentsBatch(db, api)
+    .catch(() => { console.error('[sync:orders] comment queue unavailable') })
+    .finally(() => { commentWorker = undefined })
+}
 
 export function runOrderSync() {
   running ??= (async () => {
@@ -19,7 +27,7 @@ export function runOrderSync() {
       schedules: () => cachedSchedules(),
       companyTitle: async (id: number) => (await useAccessDirectory().getCompany(id))?.title ?? null,
     }
-    await deliverPendingDealCommentsBatch(useDb(), deps.b24)
+    try {
     const summary = await syncOrders(deps, { deferPaymentDue: onecOrders, deferCrmStatus: onecOrders })
     if (!onecOrders) return { ...summary, statuses: 0, statusRun: 'skipped' as const }
     // Статусы 1С → база (курсор зависит только от записи в базу), затем сразу — в сделки.
@@ -33,9 +41,12 @@ export function runOrderSync() {
       consume: async (rows) => {
         for (const row of onec.completeOrderLines ? rows : []) {
           const order = deps.orders.findForStatus(row.orderGuid)
-          if (!order || !row.clientGuid || row.clientGuid.toLowerCase() !== order.client_guid.toLowerCase()
-            || ![String(order.id), String(order.deal_id)].includes(row.externalId)
-            || !row.reserveReadComplete || !row.lines) continue
+          if (!order || row.statusUncertain || !row.clientGuid || row.clientGuid.toLowerCase() !== order.client_guid.toLowerCase()
+            || ![String(order.id), String(order.deal_id)].includes(row.externalId)) continue
+          if (row.documentVersion) state.prepare(`INSERT INTO app_state (key, value, updated_at) VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`)
+            .run(`deal-rows-status:${order.id}`, JSON.stringify({ status: row.status, version: row.documentVersion }), new Date().toISOString())
+          if (!row.reserveReadComplete || !row.lines) continue
           const snapshot = row.lines.filter(line => line.reservedQty !== undefined).map(line => ({
             itemGuid: line.itemGuid, lineNumber: line.lineNumber, qty: line.qty, reservedQty: line.reservedQty,
           }))
@@ -51,6 +62,7 @@ export function runOrderSync() {
     if (run.status === 'done') {
       // После отказа 1С ранее сохранённая дата может быть устаревшей.
       let eligible: ReadonlySet<number> | undefined
+      let verifiedRows: Record<number, import('../../shared/dealRowsFromOnec').SyncedDealRow[]> | undefined
       if (onec.completeOrderLines) {
         const dealResult = await syncDealRowsBatch(useDb(), deps.b24, (guid, expected) => onec.completeOrderLines!(guid, expected), (guid) => {
           const item = useCatalog().item(guid)
@@ -73,11 +85,14 @@ export function runOrderSync() {
         dealSync = { checked: dealResult.checked, changed: dealResult.changed, failed: dealResult.failed }
         if (dealResult.failed) console.error(`[sync:orders] deal rows: ${dealResult.failed} failed of ${dealResult.checked}`)
         eligible = new Set(dealResult.statusEligible)
+        verifiedRows = dealResult.verifiedRows
       }
-      summary.reported += await reportToCrm(deps, () => deps.b24.stages(), eligible)
+      summary.reported += await reportToCrm(deps, () => deps.b24.stages(), eligible, verifiedRows)
       summary.reported += await reportPaymentDue(deps)
     }
     return { ...summary, statuses: applied, statusRun: run.status, ...(dealSync ? { dealSync } : {}) }
+    }
+    finally { wakeCommentWorker(useDb(), deps.b24) }
   })().finally(() => {
     running = undefined
   })

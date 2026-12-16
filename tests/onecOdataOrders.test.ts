@@ -459,6 +459,20 @@ describe('статусы по 1С: задание на перевозку и о�
     expect(t.calls.filter(c => c.url.includes('РасходныйОрдер'))).toHaveLength(0)
   })
 
+  it('не подтверждает доставку при пустом ответе по отменам закрытого заказа', async () => {
+    const order = G(77)
+    const t = onec({ existing: [{ Ref_Key: order, Number: 'ЛК-77', НомерПоДаннымКлиента: 'ЛК-77', DataVersion: 'v1', Posted: true, Статус: 'Закрыт' }], extra: {
+      Document_ЗаказКлиента_Товары: [{ Ref_Key: order, LineNumber: '1', Номенклатура_Key: G(10), Количество: 1, Цена: 10, СуммаСНДС: 12, Отменено: true }],
+    } })
+    const list = t.client.list.bind(t.client)
+    t.client.list = (async (set: string, query: Record<string, string | number>) => {
+      if (set === 'Document_ЗаказКлиента_Товары' && query.$select === 'Ref_Key,LineNumber,Отменено') return []
+      return list(set, query)
+    }) as typeof t.client.list
+    const [result] = await readOrderStatuses(t.client, opts.now)
+    expect(result!.row.statusUncertain).toBe(true)
+  })
+
   it('приоритет: отмена строк важнее задания «Закрыто»; удаление и непроведён — важнее всего', () => {
     const d = { Ref_Key: G(77), Posted: true, Статус: 'Закрыт' }
     const trip = { status: 'delivered' as const, date: '2026-10-27' }
@@ -607,10 +621,17 @@ describe('полный состав 1С перед обновлением сде
     expect(await readCompleteOrderLines(source([cancelled], doc, extra), order, { orderId: 71, dealId: 68408, clientGuid: PARTNER, currency: 'BYN' })).toMatchObject([{ cancelled: true }])
   })
 
+  it('не подтверждает доставку для полностью отменённых товаров', async () => {
+    const cancelled = { ...good, Отменено: true, ПричинаОтмены_Key: G(91) }
+    const doc = { Ref_Key: order, DeletionMark: false, СуммаДокумента: 0, DataVersion: 'v1', Posted: true, Статус: 'Закрыт' }
+    await expect(readCompleteOrderLines(source([cancelled], doc), order, { orderId: 71, dealId: 68408, clientGuid: PARTNER, currency: 'BYN', status: 'delivered', documentVersion: 'v1' })).rejects.toThrow('status changed')
+  })
+
   it('отклоняет повреждённую строку, отсутствующий налог и удалённый документ', async () => {
     await expect(readCompleteOrderLines(source([{ ...good, Номенклатура_Key: null }]), order, { orderId: 71, dealId: 68408, clientGuid: PARTNER, currency: 'BYN' })).rejects.toThrow('incomplete')
     await expect(readCompleteOrderLines(source([good]), order, { orderId: 72, dealId: 68408, clientGuid: PARTNER, currency: 'BYN' })).rejects.toThrow('request or client')
     await expect(readCompleteOrderLines(source([good]), order, { orderId: 71, dealId: 68408, clientGuid: PARTNER, currency: 'BYN', status: 'delivered' })).rejects.toThrow('no longer posted')
+    await expect(readCompleteOrderLines(source([good]), order, { orderId: 71, dealId: 68408, clientGuid: PARTNER, currency: 'BYN', documentVersion: 'changed' })).rejects.toThrow('status version is stale')
     await expect(readCompleteOrderLines(source([good]), order, { orderId: 71, dealId: 68408, clientGuid: G(99), currency: 'BYN' })).rejects.toThrow('request or client')
     await expect(readCompleteOrderLines(source([{ ...good, Количество: 0 }]), order, { orderId: 71, dealId: 68408, clientGuid: PARTNER, currency: 'BYN' })).rejects.toThrow('incomplete')
     await expect(readCompleteOrderLines(source([{ ...good, СтавкаНДС_Key: null }]), order, { orderId: 71, dealId: 68408, clientGuid: PARTNER, currency: 'BYN' })).rejects.toThrow('incomplete')

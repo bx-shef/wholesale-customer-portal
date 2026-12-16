@@ -5,6 +5,9 @@ import { neutralizeBb } from '../../shared/cart'
 import { DealRowsMismatchError } from '../services/b24Orders'
 import { OnecCashReceiptError, OnecDeletedOrderError } from '../services/onec'
 
+// Проход заметок и основной обмен не обрабатывают одну заявку одновременно.
+const busyOrders = new Set<number>()
+
 interface PendingSync {
   marker: string
   text: string
@@ -16,6 +19,7 @@ export interface DealSyncApi {
   dealRowsForSync(dealId: number, requestId: string, expected: { companyId: number, currency: string }): Promise<DealRowSummary[] | null>
   dealAmountForSync(dealId: number, requestId: string, expected: { companyId: number, currency: string }): Promise<number | null>
   dealAutoAmountForSync(dealId: number, requestId: string, expected: { companyId: number, currency: string }): Promise<boolean>
+  dealClosedForSync(dealId: number, requestId: string, expected: { companyId: number, currency: string }): Promise<boolean | null>
   syncDealRows(dealId: number, requestId: string, rows: SyncedDealRow[], expected: { companyId: number, currency: string }): Promise<'changed' | 'same' | 'skip'>
   hasDealSyncComment(dealId: number, marker: string): Promise<boolean>
   commentDealSync(dealId: number, requestId: string, expected: { companyId: number, currency: string }, text: string): Promise<void>
@@ -44,20 +48,21 @@ export async function deliverConfirmedComment(
     const pending = JSON.parse(saved.value) as PendingSync
     if (pending.confirmed) queueConfirmedComment(db, order.id, pending)
     else {
-      // Потерянный ответ на запись можно разобрать без нового чтения 1С.
-      const actual = await api.dealRowsForSync(order.dealId, order.requestId, order)
-      const amount = await api.dealAmountForSync(order.dealId, order.requestId, order)
-      const automatic = await api.dealAutoAmountForSync(order.dealId, order.requestId, order)
-      if (actual === null || amount === null || !automatic) return
-      const target = pending.rows.reduce((sum, row) => sum + Math.round(row.PRICE * row.QUANTITY * 100), 0)
-      const matches = sameDealRows(pending.rows, actual) && Math.round(amount * 100) === target
-      if (matches) {
-        const again = await api.dealRowsForSync(order.dealId, order.requestId, order)
-        const amountAgain = await api.dealAmountForSync(order.dealId, order.requestId, order)
-        if (!again || amountAgain === null || !sameDealRows(pending.rows, again) || Math.round(amountAgain * 100) !== target) return
+      // Незавершённая новая запись не задерживает ранее подтверждённые заметки.
+      try {
+        const actual = await api.dealRowsForSync(order.dealId, order.requestId, order)
+        const amount = await api.dealAmountForSync(order.dealId, order.requestId, order)
+        const automatic = await api.dealAutoAmountForSync(order.dealId, order.requestId, order)
+        if (actual !== null && amount !== null && automatic) {
+          const target = pending.rows.reduce((sum, row) => sum + Math.round(row.PRICE * row.QUANTITY * 100), 0)
+          const matches = sameDealRows(pending.rows, actual) && Math.round(amount * 100) === target
+          const again = matches ? await api.dealRowsForSync(order.dealId, order.requestId, order) : null
+          const amountAgain = matches ? await api.dealAmountForSync(order.dealId, order.requestId, order) : null
+          const confirmed = !!again && amountAgain !== null && sameDealRows(pending.rows, again) && Math.round(amountAgain * 100) === target
+          if (confirmed) queueConfirmedComment(db, order.id, { ...pending, confirmed: true })
+        }
       }
-      else pending.text = neutralizeBb(`Попытка синхронизации товаров с 1С: результат прежней записи не подтверждён; текущий состав будет сверен заново. ${pending.marker}`)
-      queueConfirmedComment(db, order.id, { ...pending, confirmed: true })
+      catch { console.warn(`[orders:deal-rows] pending write requires review for order ${order.id}`) }
     }
   }
   const cursorKey = `deal-rows-comment-position:${order.id}`
@@ -90,8 +95,12 @@ export async function deliverPendingDealCommentsBatch(db: DatabaseSync, api: Dea
   let orders = select.all(cursor) as unknown as CommentOrder[]
   if (!orders.length && cursor > 0) orders = select.all(0) as unknown as CommentOrder[]
   for (const order of orders) {
-    try { await deliverConfirmedComment(db, api, order) }
-    catch { console.warn(`[orders:deal-rows] comment queue unavailable for order ${order.id}`) }
+    if (!busyOrders.has(order.id)) {
+      busyOrders.add(order.id)
+      try { await deliverConfirmedComment(db, api, order) }
+      catch { console.warn(`[orders:deal-rows] comment queue unavailable for order ${order.id}`) }
+      finally { busyOrders.delete(order.id) }
+    }
     db.prepare(`INSERT INTO app_state (key, value, updated_at) VALUES (?, ?, ?)
       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`).run(key, String(order.id), new Date().toISOString())
   }
@@ -104,7 +113,7 @@ export async function deliverPendingDealCommentsBatch(db: DatabaseSync, api: Dea
 export async function reconcileDeal(
   db: DatabaseSync,
   api: DealSyncApi,
-  order: { id: number, dealId: number, requestId: string, companyId: number, currency: string },
+  order: { id: number, dealId: number, requestId: string, companyId: number, currency: string, copyDone?: number },
   desired: SyncedDealRow[],
 ): Promise<'same' | 'changed' | 'skip'> {
   const key = `deal-rows-sync:${order.id}`
@@ -120,7 +129,7 @@ export async function reconcileDeal(
     if (sameDealRows(pending.rows, current) && sameDealRows(pending.rows, desired)) {
       if (await api.syncDealRows(order.dealId, order.requestId, pending.rows, order) === 'skip') return 'skip'
       save({ ...pending, confirmed: true })
-      await deliverConfirmedComment(db, api, order)
+      queueConfirmedComment(db, order.id, { ...pending, confirmed: true })
       current = await api.dealRowsForSync(order.dealId, order.requestId, order)
       if (current === null) return 'skip'
     }
@@ -128,7 +137,7 @@ export async function reconcileDeal(
       // CRM могла принять запись до потери ответа, а затем измениться. Не теряем событие.
       const message = pending.confirmed ? pending.text : neutralizeBb(`Попытка синхронизации товаров с 1С: результат прежней записи не подтверждён; текущий состав будет сверен заново. ${pending.marker}`)
       save({ ...pending, text: message, confirmed: true })
-      await deliverConfirmedComment(db, api, order)
+      queueConfirmedComment(db, order.id, { ...pending, text: message, confirmed: true })
     }
   }
   const amount = await api.dealAmountForSync(order.dealId, order.requestId, order)
@@ -144,7 +153,7 @@ export async function reconcileDeal(
   const result = await api.syncDealRows(order.dealId, order.requestId, desired, order)
   if (result === 'skip') { clear(); return 'skip' }
   save({ marker, text, rows: desired, confirmed: true })
-  await deliverConfirmedComment(db, api, order)
+  queueConfirmedComment(db, order.id, { marker, text, rows: desired, confirmed: true })
   return 'changed'
 }
 
@@ -152,28 +161,33 @@ export async function reconcileDeal(
 export async function syncDealRowsBatch(
   db: DatabaseSync,
   api: DealSyncApi,
-  readLines: (guid: string, expected: { orderId: number, dealId: number, clientGuid: string, currency: string, status?: string }) => Promise<import('../../shared/onec/schemas').OrderStatusRowT['lines']>,
+  readLines: (guid: string, expected: { orderId: number, dealId: number, clientGuid: string, currency: string, status?: string, documentVersion?: string }) => Promise<import('../../shared/onec/schemas').OrderStatusRowT['lines']>,
   lookup: (guid: string) => import('../../shared/dealRowsFromOnec').ProductIdentity | undefined,
   applyPortalLines?: (guid: string, lines: NonNullable<import('../../shared/onec/schemas').OrderStatusRowT['lines']>) => void,
-): Promise<{ checked: number, changed: number, failed: number, statusEligible: number[] }> {
+): Promise<{ checked: number, changed: number, failed: number, statusEligible: number[], verifiedRows: Record<number, SyncedDealRow[]> }> {
   const key = 'deal-rows-sync-cursor'
   const cursor = Number((db.prepare('SELECT value FROM app_state WHERE key = ?').get(key) as { value: string } | undefined)?.value ?? 0)
-  const select = db.prepare(`SELECT id, deal_id AS dealId, request_id AS requestId, onec_order_guid AS onecGuid, client_guid AS clientGuid, company_id AS companyId, currency, status
+  const select = db.prepare(`SELECT id, deal_id AS dealId, request_id AS requestId, onec_order_guid AS onecGuid, client_guid AS clientGuid, company_id AS companyId, currency, status, crm_status AS crmStatus, copy_done AS copyDone
     FROM order_request WHERE id > ? AND deal_id IS NOT NULL AND onec_order_guid IS NOT NULL ORDER BY id LIMIT 5`)
-  type Row = { id: number, dealId: number, requestId: string, onecGuid: string, clientGuid: string, companyId: number, currency: string, status: string }
+  type Row = { id: number, dealId: number, requestId: string, onecGuid: string, clientGuid: string, companyId: number, currency: string, status: string, crmStatus: string | null, copyDone: number }
   let orders = select.all(cursor) as unknown as Row[]
   if (!orders.length && cursor > 0) orders = select.all(0) as unknown as Row[]
-  const result: { checked: number, changed: number, failed: number, statusEligible: number[] } = { checked: 0, changed: 0, failed: 0, statusEligible: [] }
+  const result: { checked: number, changed: number, failed: number, statusEligible: number[], verifiedRows: Record<number, SyncedDealRow[]> } = { checked: 0, changed: 0, failed: 0, statusEligible: [], verifiedRows: {} }
   for (const order of orders) {
+    if (busyOrders.has(order.id)) { result.failed++; result.checked++; continue }
+    busyOrders.add(order.id)
     const blockKey = `deal-rows-sync-blocked:${order.id}`
-    let blocked = !!db.prepare('SELECT key FROM app_state WHERE key = ?').get(blockKey)
+    let blocked = false
     try {
-      // Уже подтверждённые комментарии можно доставлять и во время карантина.
-      await deliverConfirmedComment(db, api, order)
+      blocked = !!db.prepare('SELECT key FROM app_state WHERE key = ?').get(blockKey)
+    const proofRow = db.prepare('SELECT value FROM app_state WHERE key = ?').get(`deal-rows-status:${order.id}`) as { value: string } | undefined
+    const proof = proofRow ? JSON.parse(proofRow.value) as { status: string, version: string } : undefined
+    const statusCurrent = order.crmStatus === order.status || (!!proof?.version && proof.status === order.status)
+    const documentVersion = order.crmStatus !== order.status && proof?.status === order.status ? proof.version : undefined
       let verifiedFresh: NonNullable<import('../../shared/onec/schemas').OrderStatusRowT['lines']> | undefined
       if (blocked) {
         // До снятия карантина только читаем 1С и CRM: они обязаны уже совпасть.
-        const fresh = await readLines(order.onecGuid, { orderId: order.id, dealId: order.dealId, clientGuid: order.clientGuid, currency: order.currency, status: order.status })
+        const fresh = await readLines(order.onecGuid, { orderId: order.id, dealId: order.dealId, clientGuid: order.clientGuid, currency: order.currency, status: order.status, ...(documentVersion ? { documentVersion } : {}) })
         if (!fresh?.length) throw new DealRowsMismatchError('Synchronization requires review')
         const { dealRowsFromOnec } = await import('../../shared/dealRowsFromOnec')
         const expected = dealRowsFromOnec(fresh.map(line => ({
@@ -196,18 +210,24 @@ export async function syncDealRowsBatch(
         db.prepare('DELETE FROM app_state WHERE key = ?').run(blockKey)
         blocked = false
       }
-      const fresh = verifiedFresh ?? await readLines(order.onecGuid, { orderId: order.id, dealId: order.dealId, clientGuid: order.clientGuid, currency: order.currency, status: order.status })
+      const fresh = verifiedFresh ?? await readLines(order.onecGuid, { orderId: order.id, dealId: order.dealId, clientGuid: order.clientGuid, currency: order.currency, status: order.status, ...(documentVersion ? { documentVersion } : {}) })
       if (!fresh?.length) throw new Error('Fresh order lines unavailable')
       const { dealRowsFromOnec } = await import('../../shared/dealRowsFromOnec')
       const rows = dealRowsFromOnec(fresh.map(line => ({
         guid: line.itemGuid, qty: line.qty, price: line.price, total: line.total, cancelled: line.cancelled,
         netTotal: line.netTotal, vatAmount: line.vatAmount, vatRate: line.vatRate,
       })), lookup)
+      const closed = await api.dealClosedForSync(order.dealId, order.requestId, order)
+      if (closed === null) throw new Error('CRM deal identity not confirmed')
+      if (closed) throw new Error('Closed deal requires verified robot copy handling')
       applyPortalLines?.(order.onecGuid, fresh)
       const outcome = await reconcileDeal(db, api, order, rows)
       if (outcome === 'changed') result.changed++
       if (outcome === 'skip') { result.failed++; console.warn(`[orders:deal-rows] order ${order.id}: deal identity not confirmed`) }
-      if (outcome !== 'skip' && (order.status !== 'cancelled' || fresh.every(line => line.cancelled))) result.statusEligible.push(order.id)
+      if (outcome !== 'skip' && statusCurrent && (order.status !== 'cancelled' || fresh.every(line => line.cancelled))) {
+        result.statusEligible.push(order.id)
+        result.verifiedRows[order.id] = rows
+      }
     }
     catch (error) {
       if (blocked) result.failed++
@@ -237,6 +257,7 @@ export async function syncDealRowsBatch(
       }
       console.error(`[orders:deal-rows] order ${order.id}: ${error instanceof Error ? error.name : 'error'}`)
     }
+    finally { busyOrders.delete(order.id) }
     result.checked++
     db.prepare(`INSERT INTO app_state (key, value, updated_at) VALUES (?, ?, ?)
       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`).run(key, String(order.id), new Date().toISOString())

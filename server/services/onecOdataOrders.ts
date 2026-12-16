@@ -267,6 +267,7 @@ export function orderStatusRow(d: OrderDocRow, changedAt: string, state?: string
     orderGuid: d.Ref_Key.toLowerCase(),
     externalId: mark.slice(ORDER_MARK.length),
     ...(ref(d.Партнер_Key) ? { clientGuid: ref(d.Партнер_Key)! } : {}),
+    ...(d.DataVersion ? { documentVersion: d.DataVersion } : {}),
     number: (d.Number ?? '').trim() || d.Ref_Key,
     status,
     shipmentDate: ship,
@@ -403,8 +404,12 @@ export async function readOrderStatuses(client: ODataClient, now: Date): Promise
   const live = docs.filter(d => !d.DeletionMark && d.Posted && !settled(d))
   const keyOf = (d: OrderDocRow) => d.Ref_Key.toLowerCase()
   let cancelled = new Set<string>()
+  const cancellationCandidates = live.filter(d => (d.Статус ?? '').trim() === 'Закрыт' || states?.get(keyOf(d)) === 'Закрыт').map(keyOf)
+  const cancellationSeen = new Set<string>()
+  let cancellationReadComplete = false
   try {
-    cancelled = await readAllLinesCancelled(client, live.filter(d => (d.Статус ?? '').trim() === 'Закрыт' || states?.get(keyOf(d)) === 'Закрыт').map(keyOf))
+    cancelled = await readAllLinesCancelled(client, cancellationCandidates, cancellationSeen)
+    cancellationReadComplete = true
   }
   catch (e) {
     console.warn(`[orders:odata] order lines cancel flag unavailable, rule skipped: ${(e as Error).name}`)
@@ -481,6 +486,8 @@ export async function readOrderStatuses(client: ODataClient, now: Date): Promise
     const k = keyOf(d)
     const row = orderStatusRow(d, `2000-01-01T00:00:00${ONEC_TZ}`, states?.get(k), { allLinesCancelled: cancelled.has(k), trip: shipping.trips.get(k) })
     if (!row) return []
+    if (!d.DeletionMark && ['shipped', 'delivered', 'cancelled'].includes(row.status)
+      && (!states || !cancellationReadComplete || (cancellationCandidates.includes(k) && !cancellationSeen.has(k)))) row.statusUncertain = true
     if (cashReceipts.has(k)) {
       row.status = 'delivered'
       row.paymentDueUncertain = true
@@ -500,7 +507,7 @@ export async function readOrderStatuses(client: ODataClient, now: Date): Promise
     // Подтверждение доставки и задание (статус, дата) — в версии через статус и дату отгрузки:
     // меняются по другим документам, а не по заказу.
     // Дата платежа — тоже в версии: её пишет проведение реализации, а не правка заказа.
-    return [{ row, version: d.DataVersion ? `${d.DataVersion}|${row.status}|${row.shipmentDate ?? ''}|${row.deliveryConfirmed ? 1 : 0}${linesKey ? `|${linesKey}` : ''}${row.reserveReadComplete ? '|reserve-complete' : ''}${row.paymentDue ? `|${row.paymentDue}` : ''}${row.paymentDueUncertain ? '|due-uncertain' : ''}` : '' }]
+    return [{ row, version: d.DataVersion ? `${d.DataVersion}|${row.status}|${row.shipmentDate ?? ''}|${row.deliveryConfirmed ? 1 : 0}${linesKey ? `|${linesKey}` : ''}${row.reserveReadComplete ? '|reserve-complete' : ''}${row.statusUncertain ? '|status-uncertain' : ''}${row.paymentDue ? `|${row.paymentDue}` : ''}${row.paymentDueUncertain ? '|due-uncertain' : ''}` : '' }]
   })
 }
 
@@ -649,19 +656,21 @@ export async function readPaymentDue(client: ODataClient, orders: string[]): Pro
  * Заказы, у которых в табличной части «Товары» есть строки и все отменены (`Отменено`).
  * Поля нет — 1С отвечает ошибкой на `$select`, вызывающий правило пропускает.
  */
-export async function readAllLinesCancelled(client: ODataClient, orders: string[]): Promise<Set<string>> {
-  const lines = new Map<string, { all: number, off: number }>()
+export async function readAllLinesCancelled(client: ODataClient, orders: string[], seen?: Set<string>): Promise<Set<string>> {
+  const lines = new Map<string, { all: number, off: number, invalid: boolean }>()
   for (const $filter of orFilters(orders.map(g => `Ref_Key eq guid'${assertGuid(g)}'`))) {
-    const rows = await client.list<{ Ref_Key: string, Отменено?: boolean }>('Document_ЗаказКлиента_Товары', { $select: 'Ref_Key,Отменено', $filter })
+    const rows = await listAll<{ Ref_Key: string, Отменено?: boolean }>(client, 'Document_ЗаказКлиента_Товары', { $select: 'Ref_Key,LineNumber,Отменено', $filter }, 'Ref_Key,LineNumber')
     for (const r of rows) {
       const k = r.Ref_Key.toLowerCase()
-      const c = lines.get(k) ?? { all: 0, off: 0 }
+      const c = lines.get(k) ?? { all: 0, off: 0, invalid: false }
       c.all++
+      if (typeof r.Отменено !== 'boolean') c.invalid = true
       if (r.Отменено === true) c.off++
       lines.set(k, c)
     }
   }
-  return new Set([...lines].filter(([, c]) => c.off === c.all).map(([k]) => k))
+  for (const [key, c] of lines) if (!c.invalid) seen?.add(key)
+  return new Set([...lines].filter(([, c]) => !c.invalid && c.off === c.all).map(([k]) => k))
 }
 
 async function applyOrderReserves(client: ODataClient, lines: Map<string, OrderLineRow[]>, orders: string[]): Promise<void> {
@@ -786,7 +795,7 @@ export async function readOrderLines(client: ODataClient, orders: string[]): Pro
  * Свежий полный состав конкретного заказа для синхронизации сделки.
  * Нельзя преобразовывать повреждённую строку в нулевую или молча пропускать её.
  */
-export async function readCompleteOrderLines(client: ODataClient, orderGuid: string, expected: { orderId: number, dealId: number, clientGuid: string, currency: string, status?: string }): Promise<NonNullable<OrderStatusRowT['lines']>> {
+export async function readCompleteOrderLines(client: ODataClient, orderGuid: string, expected: { orderId: number, dealId: number, clientGuid: string, currency: string, status?: string, documentVersion?: string }): Promise<NonNullable<OrderStatusRowT['lines']>> {
   const order = assertGuid(orderGuid).toLowerCase()
   const readDoc = () => client.getPath<{ Ref_Key: string, DeletionMark?: boolean, СуммаДокумента?: number, DataVersion?: string, Комментарий?: string, Posted?: boolean, Статус?: string, НомерПоДаннымКлиента?: string, Партнер_Key?: string, Валюта_Key?: string, Товары?: OrderLineRow[] }>(
     `${encodeURIComponent('Document_ЗаказКлиента')}(guid'${order}')`, 'Document_ЗаказКлиента',
@@ -797,6 +806,7 @@ export async function readCompleteOrderLines(client: ODataClient, orderGuid: str
     throw new OnecError('contract', '1C order does not match request or client')
   }
   if (!doc.DataVersion) throw new OnecError('contract', '1C document version unavailable')
+  if (expected.documentVersion && doc.DataVersion !== expected.documentVersion) throw new OnecError('contract', '1C order status version is stale')
   if (!doc.DeletionMark && expected.status && !['new', 'sent', 'cancelled'].includes(expected.status) && doc.Posted !== true) throw new OnecError('contract', '1C order is no longer posted')
   const currencyKey = ref(doc.Валюта_Key)
   if (!currencyKey) throw new OnecError('contract', '1C currency unavailable')
@@ -866,6 +876,22 @@ export async function readCompleteOrderLines(client: ODataClient, orderGuid: str
     if (!completeCashSale) throw new OnecError('contract', '1C partial cash receipt requires review')
     throw new OnecCashReceiptError(orderLinesOf(rows.map(row => ref(row.ПричинаОтмены_Key) === '28da17d6-90fb-11ea-9528-00155d008d00'
       ? { ...row, Отменено: false, soldByCashReceipt: true } : row)))
+  }
+  if (expected.documentVersion && expected.status && ['confirmed', 'assembled', 'shipped', 'delivered'].includes(expected.status)) {
+    const currentStatus = async () => {
+      const states = await readOrderStates(client, [order])
+      const base = orderStatusOf(doc, states.get(order))
+      const confirmable = STATE_READY.has(states.get(order) ?? '') || ORDER_IN_WORK.has((doc.Статус ?? '').trim())
+      const candidate = !rows.every(row => row.Отменено) && (confirmable || base === 'assembled' || base === 'shipped')
+      const shipping = candidate ? await readShipping(client, [order], confirmable ? new Set([order]) : new Set(), states) : { trips: new Map<string, OrderTrip>() }
+      return orderStatusOf(doc, states.get(order), { allLinesCancelled: rows.every(row => row.Отменено), trip: shipping.trips.get(order) })
+    }
+    const status = await currentStatus()
+    const statusAgain = await currentStatus()
+    const latest = await readDoc()
+    if (status !== expected.status || statusAgain !== expected.status || latest.DataVersion !== doc.DataVersion || latest.DeletionMark !== false) {
+      throw new OnecError('contract', '1C order status changed while reading')
+    }
   }
   return orderLinesOf(rows)
 }

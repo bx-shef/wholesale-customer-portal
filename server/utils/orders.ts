@@ -259,6 +259,8 @@ export function createOrderStore(db: DatabaseSync) {
   const dueReported = db.prepare('UPDATE order_request SET payment_due_crm = ? WHERE id = ?')
   const copies = db.prepare(`SELECT * FROM order_request WHERE deal_id IS NOT NULL AND copy_done = 0
     AND status IN ('cancelled', 'delivered') AND updated_at >= ? ORDER BY id LIMIT ?`)
+  const markCopyWindow = db.prepare(`INSERT INTO app_state (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO NOTHING`)
+  const resetCopyWindow = db.prepare('UPDATE order_request SET copy_done = 0, updated_at = ? WHERE id = ?')
   const copyDone = db.prepare('UPDATE order_request SET copy_done = 1 WHERE id = ?')
   const DONE = DONE_STATUSES.map(s => `'${s}'`).join(', ')
   const countTabs = db.prepare(`SELECT SUM(CASE WHEN status IN (${DONE}) THEN 0 ELSE 1 END) AS active,
@@ -356,6 +358,14 @@ export function createOrderStore(db: DatabaseSync) {
     paymentDueReported(id: number, day: string) { dueReported.run(day, id) },
     /** Закрытые заявки за последние сутки, у которых копию сделки роботом клиента ещё не разбирали. */
     closedForCopy(now: Date, limit = 20): OrderRowDb[] { return copies.all(new Date(now.getTime() - COPY_WINDOW_MS).toISOString(), limit) as unknown as OrderRowDb[] },
+    copyStageSeen(id: number, at: string) {
+      db.exec('BEGIN')
+      try {
+        if (Number(markCopyWindow.run(`deal-copy-window:${id}`, at, at).changes) === 1) resetCopyWindow.run(at, id)
+        db.exec('COMMIT')
+      }
+      catch (error) { db.exec('ROLLBACK'); throw error }
+    },
     copyDone(id: number) { copyDone.run(id) },
     list(companyId: number, limit = 20, offset = 0): OrderListRow[] {
       const lim = Math.min(Math.max(Math.trunc(limit) || 20, 1), 50)

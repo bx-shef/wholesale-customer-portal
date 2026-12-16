@@ -457,6 +457,14 @@ export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
       return amount
     },
 
+    async dealClosedForSync(dealId: number, requestId: string, expected: { companyId: number, currency: string }): Promise<boolean | null> {
+      const deal = await getDeal(dealId)
+      if (!deal || deal.originatorId !== DEAL_ORIGINATOR || deal.originId !== requestId || Number(deal.companyId) !== expected.companyId || deal.currencyId !== expected.currency) return null
+      const semantic = String(deal.stageSemanticId ?? '')
+      if (!['P', 'S', 'F'].includes(semantic)) return null
+      return semantic !== 'P'
+    },
+
     async dealAutoAmountForSync(dealId: number, requestId: string, expected: { companyId: number, currency: string }): Promise<boolean> {
       const deal = await getDeal(dealId)
       return !!deal && deal.originatorId === DEAL_ORIGINATOR && deal.originId === requestId && Number(deal.companyId) === expected.companyId
@@ -479,7 +487,7 @@ export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
       }
     },
     /** Заменить товары только в сделке этой заявки и подтвердить результат чтением. */
-    async syncDealRows(dealId: number, requestId: string, rows: SyncedDealRow[], expected: { companyId: number, currency: string }): Promise<'changed' | 'same' | 'skip'> {
+    async syncDealRows(dealId: number, requestId: string, rows: SyncedDealRow[], expected: { companyId: number, currency: string, copyDone?: number }): Promise<'changed' | 'same' | 'skip'> {
       const deal = await getDeal(dealId)
       if (!deal || deal.originatorId !== DEAL_ORIGINATOR || deal.originId !== requestId || Number(deal.companyId) !== expected.companyId || deal.currencyId !== expected.currency) return 'skip'
       if (deal.isManualOpportunity !== 'N') throw new DealRowsMismatchError('CRM manual amount is enabled or unknown')
@@ -496,12 +504,16 @@ export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
       const beforeWrite = await getDeal(dealId)
       if (!beforeWrite || beforeWrite.originatorId !== DEAL_ORIGINATOR || beforeWrite.originId !== requestId || Number(beforeWrite.companyId) !== expected.companyId || beforeWrite.currencyId !== expected.currency || beforeWrite.isManualOpportunity !== 'N') return 'skip'
       if (beforeWrite.opportunity === null || beforeWrite.opportunity === undefined || String(beforeWrite.opportunity).trim() === '' || !Number.isFinite(Number(beforeWrite.opportunity))) throw new DealRowsMismatchError('CRM amount is unavailable before write')
+      const stageSemantic = String(beforeWrite.stageSemanticId ?? '')
+      if (stageSemantic !== 'P') return 'skip'
       if (rows.length || !sameDealRows(rows, before)) await call('crm.deal.productrows.set', { id: dealId, rows })
       if (!rows.length) {
         const emptyDeal = await getDeal(dealId)
         if (!emptyDeal || emptyDeal.originatorId !== DEAL_ORIGINATOR || emptyDeal.originId !== requestId || Number(emptyDeal.companyId) !== expected.companyId || emptyDeal.currencyId !== expected.currency || emptyDeal.isManualOpportunity !== 'N') {
           throw new DealRowsMismatchError('CRM deal identity changed after clearing rows')
         }
+        const emptyStage = String(emptyDeal.stageSemanticId ?? '')
+        if (emptyStage !== 'P') throw new DealRowsMismatchError('CRM stage changed after clearing rows')
         if (emptyDeal.opportunity === null || emptyDeal.opportunity === undefined || String(emptyDeal.opportunity).trim() === '' || !Number.isFinite(Number(emptyDeal.opportunity))) throw new DealRowsMismatchError('CRM amount is unavailable after clearing rows')
         if (Math.round(Number(emptyDeal.opportunity) * 100) !== 0) await call('crm.item.update', { entityTypeId: 2, id: dealId, fields: { opportunity: 0, isManualOpportunity: 'N' } })
       }

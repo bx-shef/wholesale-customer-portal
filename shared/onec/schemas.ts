@@ -162,6 +162,8 @@ export const OrderStatusRow = z.object({
   externalId: z.string(),
   clientGuid: Guid.optional(),
   reserveReadComplete: z.boolean().optional(),
+  documentVersion: z.string().min(1).optional(),
+  statusUncertain: z.boolean().optional(),
   number: z.string().min(1).max(64),
   status: OrderStatus,
   shipmentDate: DateOnly.nullable(),

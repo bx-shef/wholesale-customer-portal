@@ -10,7 +10,7 @@ describe('сохранение товарных строк сделки', () => 
     let lost = true
     let writes = 0
     const api = createB24Orders(async (method, params) => {
-      if (method === 'crm.item.get') return { item: { originatorId: DEAL_ORIGINATOR, originId: 'req', companyId: 1, currencyId: 'BYN', isManualOpportunity: 'N', opportunity: stored.length ? 798.34 : 0 } }
+      if (method === 'crm.item.get') return { item: { originatorId: DEAL_ORIGINATOR, originId: 'req', companyId: 1, currencyId: 'BYN', isManualOpportunity: 'N', stageSemanticId: 'P', opportunity: stored.length ? 798.34 : 0 } }
       if (method === 'crm.deal.productrows.get') return stored
       if (method === 'crm.deal.productrows.set') {
         stored = params.rows as SyncedDealRow[]
@@ -30,7 +30,7 @@ describe('сохранение товарных строк сделки', () => 
   it('останавливается при расхождении суммы после записи', async () => {
     let stored: SyncedDealRow[] = []
     const api = createB24Orders(async (method, params) => {
-      if (method === 'crm.item.get') return { item: { originatorId: DEAL_ORIGINATOR, originId: 'req', companyId: 1, currencyId: 'BYN', isManualOpportunity: 'N', opportunity: 1 } }
+      if (method === 'crm.item.get') return { item: { originatorId: DEAL_ORIGINATOR, originId: 'req', companyId: 1, currencyId: 'BYN', isManualOpportunity: 'N', stageSemanticId: 'P', opportunity: 1 } }
       if (method === 'crm.deal.productrows.get') return stored
       if (method === 'crm.deal.productrows.set') { stored = params.rows as SyncedDealRow[]; return true }
       throw new Error(method)
@@ -39,7 +39,7 @@ describe('сохранение товарных строк сделки', () => 
   })
 
   it('не меняет сделку другой компании или валюты и не пишет товары при ручном итоге', async () => {
-    let deal = { originatorId: DEAL_ORIGINATOR, originId: 'req', companyId: 2, currencyId: 'BYN', isManualOpportunity: 'N', opportunity: 0 }
+    let deal = { originatorId: DEAL_ORIGINATOR, originId: 'req', companyId: 2, currencyId: 'BYN', isManualOpportunity: 'N', stageSemanticId: 'P', opportunity: 0 }
     let writes = 0
     const api = createB24Orders(async (method) => {
       if (method === 'crm.item.get') return { item: deal }
@@ -62,7 +62,7 @@ describe('сохранение товарных строк сделки', () => 
     let amount = 798.34
     let updates = 0
     const api = createB24Orders(async (method, params) => {
-      if (method === 'crm.item.get') return { item: { originatorId: DEAL_ORIGINATOR, originId: 'req', companyId: 1, currencyId: 'BYN', isManualOpportunity: 'N', opportunity: amount } }
+      if (method === 'crm.item.get') return { item: { originatorId: DEAL_ORIGINATOR, originId: 'req', companyId: 1, currencyId: 'BYN', isManualOpportunity: 'N', stageSemanticId: 'P', opportunity: amount } }
       if (method === 'crm.deal.productrows.get') return stored
       if (method === 'crm.deal.productrows.set') { stored = params.rows as SyncedDealRow[]; return true }
       if (method === 'crm.item.update') { amount = 0; updates++; return { item: {} } }
@@ -103,7 +103,7 @@ describe('сохранение товарных строк сделки', () => 
     const api = createB24Orders(async (method, params) => {
       if (method === 'crm.item.get') {
         reads++
-        return { item: { originatorId: DEAL_ORIGINATOR, originId: 'req', companyId: 1, currencyId: 'BYN', isManualOpportunity: 'N', opportunity: reads === 2 || afterWrite ? null : 0 } }
+        return { item: { originatorId: DEAL_ORIGINATOR, originId: 'req', companyId: 1, currencyId: 'BYN', isManualOpportunity: 'N', stageSemanticId: 'P', opportunity: reads === 2 || afterWrite ? null : 0 } }
       }
       if (method === 'crm.deal.productrows.get') return stored
       if (method === 'crm.deal.productrows.set') { stored = params.rows as SyncedDealRow[]; writes++; afterWrite = true; return true }

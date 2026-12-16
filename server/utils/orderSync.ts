@@ -21,6 +21,7 @@
  */
 import type { OrderLineFactT, OrderRequestT, OrderStatusRowT, OrderStatusT } from '../../shared/onec/schemas'
 import { createHash } from 'node:crypto'
+import { sameDealRows, type SyncedDealRow } from '../../shared/dealRowsFromOnec'
 import { neutralizeBb } from '../../shared/cart'
 import { MINSK_OFFSET_MIN, nextDelivery, type TripSchedule } from '../../shared/delivery'
 import type { DealStage, B24Orders } from '../services/b24Orders'
@@ -34,7 +35,7 @@ import { sumMoney } from '../../shared/vat'
 export interface OrderSyncDeps {
   orders: OrderStore
   clients: ClientStore
-  b24: Pick<B24Orders, 'createDeal' | 'stages' | 'stagesOf' | 'dealStage' | 'moveDeal' | 'comment' | 'setPaymentDue' | 'clearRobotCopy' | 'dealRowsForSync' | 'commentDealSync' | 'hasDealSyncComment'>
+  b24: Pick<B24Orders, 'createDeal' | 'stages' | 'stagesOf' | 'dealStage' | 'moveDeal' | 'comment' | 'setPaymentDue' | 'clearRobotCopy' | 'dealRowsForSync' | 'dealAmountForSync' | 'dealAutoAmountForSync' | 'commentDealSync' | 'hasDealSyncComment'>
   createOnecOrder: (order: OrderRequestT) => Promise<{ orderGuid: string, number: string, status: OrderStatusT, items: OrderLineFactT[] }>
   schedules: () => Promise<TripSchedule[]>
   /**
@@ -216,7 +217,7 @@ export function applyOnecStatuses(rows: OrderStatusRowT[], deps: Pick<OrderSyncD
   let applied = 0
   for (const r of rows) {
     const order = deps.orders.findForStatus(r.orderGuid)
-    if (!order) continue
+    if (!order || r.statusUncertain) continue
     if (opts.requireOwnership && (!r.clientGuid || r.clientGuid.toLowerCase() !== order.client_guid.toLowerCase()
       || ![String(order.id), String(order.deal_id)].includes(r.externalId))) continue
     deps.orders.setTrip(order.id, r.tripGuid)
@@ -276,14 +277,24 @@ export async function reportLineChanges(deps: Pick<OrderSyncDeps, 'orders' | 'b2
 }
 
 /** Комментарий и закрытие сделки по статусу из базы. Каждая сделка — отдельно; сбой повторится. */
-export async function reportToCrm(deps: Pick<OrderSyncDeps, 'orders' | 'b24' | 'now'>, getStages: () => Promise<DealStage[]>, eligible?: ReadonlySet<number>): Promise<number> {
+export async function reportToCrm(deps: Pick<OrderSyncDeps, 'orders' | 'b24' | 'now'>, getStages: () => Promise<DealStage[]>, eligible?: ReadonlySet<number>, verifiedRows?: Readonly<Record<number, SyncedDealRow[]>>): Promise<number> {
   let reported = 0
   const candidates = eligible ? [...eligible].map(id => deps.orders.byId(id)).filter((row): row is NonNullable<typeof row> => !!row && !!row.deal_id && !!row.onec_order_guid && row.crm_status !== row.status) : deps.orders.crmBehind()
   for (const row of candidates) {
     try {
       const status = row.status as OrderStatusT
       const expected = { companyId: row.company_id, currency: row.currency }
-      if (eligible && await deps.b24.dealRowsForSync(row.deal_id!, row.request_id, expected) === null) continue
+      if (eligible) {
+        const currentRows = await deps.b24.dealRowsForSync(row.deal_id!, row.request_id, expected)
+        if (currentRows === null) continue
+        const rows = verifiedRows?.[row.id]
+        if (rows) {
+          const amount = await deps.b24.dealAmountForSync(row.deal_id!, row.request_id, expected)
+          const target = rows.reduce((sum, line) => sum + Math.round(line.PRICE * line.QUANTITY * 100), 0)
+          if (!sameDealRows(rows, currentRows) || amount === null || Math.round(amount * 100) !== target
+            || !await deps.b24.dealAutoAmountForSync(row.deal_id!, row.request_id, expected)) continue
+        }
+      }
       // Стадия — по «Схеме 1» (в прежней воронке — только закрытие), только вперёд и только открытая.
       const all = await getStages()
       const stageId = await deps.b24.dealStage(row.deal_id!)
@@ -291,6 +302,7 @@ export async function reportToCrm(deps: Pick<OrderSyncDeps, 'orders' | 'b24' | '
       const target = current && targetStage(all, current.categoryId, status)
       // Отмена из 1С — с причиной «Отменен менеджером в 1С» (ТЗ 08.12.2026): в отчётах клиента
       // отказ без причины не учитывается. Сделку, закрытую раньше менеджером, не трогаем.
+      let stageMoved = false
       if (target && shouldMove(current, target)) {
         const paymentDue = (status === 'shipped' || status === 'delivered') && row.payment_due
         await deps.b24.moveDeal(row.deal_id!, target.id, {
@@ -298,6 +310,10 @@ export async function reportToCrm(deps: Pick<OrderSyncDeps, 'orders' | 'b24' | '
           ...(paymentDue ? { paymentDue, expectedOriginId: row.request_id } : {}),
           ...(eligible ? { expectedOriginId: row.request_id, expectedCompanyId: row.company_id, expectedCurrency: row.currency, expectedStageId: stageId! } : {}),
         })
+        stageMoved = true
+      }
+      if ((status === 'delivered' || status === 'cancelled') && (stageMoved || current?.semantics === 'success' || current?.semantics === 'failure')) {
+        deps.orders.copyStageSeen(row.id, (deps.now?.() ?? new Date()).toISOString())
       }
       const number = neutralizeBb(row.onec_number ?? '')
       const receipt = status === 'delivered' && row.onec_lines && (JSON.parse(row.onec_lines) as OnecLine[]).some(l => l.soldByCashReceipt)
@@ -306,7 +322,7 @@ export async function reportToCrm(deps: Pick<OrderSyncDeps, 'orders' | 'b24' | '
         ? `Заказ в 1С создан: № ${number}. Статус: ${statusLabel}.`
         : `Статус в 1С: ${statusLabel}${row.shipment_date ? `, отгрузка ${row.shipment_date}` : ''}.`
       if (eligible) {
-        const marker = `статус ЛК ${createHash('sha256').update(`${row.id}:${row.status}:${row.updated_at}`).digest('hex').slice(0, 20)}`
+        const marker = `статус ЛК ${createHash('sha256').update(`${row.id}:${row.status}`).digest('hex').slice(0, 20)}`
         if (!await deps.b24.hasDealSyncComment(row.deal_id!, marker)) await deps.b24.commentDealSync(row.deal_id!, row.request_id, expected, `${text} ${marker}`)
       }
       else await deps.b24.comment(row.deal_id!, text)
