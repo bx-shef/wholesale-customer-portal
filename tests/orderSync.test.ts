@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { migrate } from '../server/db/sqlite'
 import { createClientStore } from '../server/utils/clients'
 import { createOrderStore, resendPauseMs, type OrderDraft } from '../server/utils/orders'
-import { applyOnecStatuses, clearRobotCopies, deliveryDateFor, isForward, reportLineChanges, reportPaymentDue, requestDay, reportToCrm, syncOrders, type OrderSyncDeps } from '../server/utils/orderSync'
+import { applyOnecStatuses, deliveryDateFor, isForward, reportLineChanges, reportPaymentDue, requestDay, reportToCrm, syncOrders, type OrderSyncDeps } from '../server/utils/orderSync'
 import { runOrderSync } from '../server/utils/orderSyncRun'
 import type { DealStage } from '../server/services/b24Orders'
 import type { OrderStatusRowT } from '../shared/onec/schemas'
@@ -54,7 +54,6 @@ describe('синхронизация заявок', () => {
         commentDealSync: vi.fn(async () => {}),
         hasDealSyncComment: vi.fn(async () => false),
         setPaymentDue: vi.fn(async (): Promise<'written' | 'skip' | 'nofield'> => 'written'),
-        clearRobotCopy: vi.fn(async (): Promise<'cleared' | 'none' | 'open'> => 'none'),
       },
       createOnecOrder: vi.fn(async (o: { items: { itemGuid: string, qty: number, price: number }[] }) => ({ orderGuid: g(900).toUpperCase(), number: 'ЛК-1', status: 'new' as const, items: o.items.map(i => ({ itemGuid: i.itemGuid, price: i.price, reserved: i.qty })) })),
       schedules: vi.fn(async () => minskTueFri),
@@ -540,53 +539,7 @@ describe('синхронизация заявок', () => {
       expect(deps.orders.byId(id)!.payment_due_crm).toBe('2026-12-26')
     })
 
-    it('копия сделки роботом: ищем после закрытия заявки, «нет» через час — больше не ищем', async () => {
-      const id = await confirmed()
-      // Открытая заявка — не ищем.
-      await clearRobotCopies(deps, NOW)
-      expect(deps.b24.clearRobotCopy).not.toHaveBeenCalled()
-      applyOnecStatuses([status('cancelled')], deps)
-      const closed = Date.parse(deps.orders.byId(id)!.updated_at)
-      await clearRobotCopies(deps, new Date(closed + 60_000))
-      expect(deps.b24.clearRobotCopy).toHaveBeenLastCalledWith(501)
-      expect(deps.orders.byId(id)!.copy_done).toBe(0)
-      // Сделку ещё не закрыли в портале — тоже ждём, но не дольше часа.
-      deps.b24.clearRobotCopy.mockResolvedValueOnce('open')
-      await clearRobotCopies(deps, new Date(closed + 30 * 60_000))
-      expect(deps.orders.byId(id)!.copy_done).toBe(0)
-      // Сделку в портале закроют позже часа — ждём: копия появится только после закрытия.
-      deps.b24.clearRobotCopy.mockResolvedValueOnce('open')
-      await clearRobotCopies(deps, new Date(closed + 61 * 60_000))
-      expect(deps.orders.byId(id)!.copy_done).toBe(0)
-      // Час прошёл, копии нет — хватит.
-      await clearRobotCopies(deps, new Date(closed + 61 * 60_000))
-      expect(deps.orders.byId(id)!.copy_done).toBe(1)
-      deps.b24.clearRobotCopy.mockClear()
-      await clearRobotCopies(deps, new Date(closed + 62 * 60_000))
-      expect(deps.b24.clearRobotCopy).not.toHaveBeenCalled()
-    })
 
-    it('повтор статуса не запускает очистку уже проверенной копии', async () => {
-      const id = await confirmed()
-      applyOnecStatuses([status('delivered')], deps)
-      deps.orders.copyDone(id)
-      await reportToCrm(deps, async () => stages)
-      expect(deps.orders.byId(id)!.copy_done).toBe(1)
-      await clearRobotCopies(deps, deps.now())
-      expect(deps.b24.clearRobotCopy).not.toHaveBeenCalled()
-    })
-
-    it('копия найдена и очищена — заявка отмечена сразу; сбой CRM — повтор', async () => {
-      const id = await confirmed()
-      applyOnecStatuses([status('delivered')], deps)
-      const closed = Date.parse(deps.orders.byId(id)!.updated_at)
-      deps.b24.clearRobotCopy.mockRejectedValueOnce(new Error('503'))
-      expect(await clearRobotCopies(deps, new Date(closed + 60_000))).toBe(0)
-      expect(deps.orders.byId(id)!.copy_done).toBe(0)
-      deps.b24.clearRobotCopy.mockResolvedValueOnce('cleared')
-      expect(await clearRobotCopies(deps, new Date(closed + 120_000))).toBe(1)
-      expect(deps.orders.byId(id)!.copy_done).toBe(1)
-    })
   })
 
   it('дата доставки — день рейса по Минску; без рейса — завтра по Минску', () => {

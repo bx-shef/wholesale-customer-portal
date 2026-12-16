@@ -17,7 +17,6 @@
  *    отгрузке», в пути → «Отгружен», доставлена → успех, отменена → «Разовый отказ» с причиной
  *    «Отменен менеджером в 1С»). Дата платежа по остатку — в «Дату последнего платежа» отгруженной
  *    сделки. Сбой CRM повторяется следующим запуском.
- * 5. Копия закрытой сделки роботом клиента на «Базе клиентов» — без наших товаров и суммы.
  */
 import type { OrderLineFactT, OrderRequestT, OrderStatusRowT, OrderStatusT } from '../../shared/onec/schemas'
 import { createHash } from 'node:crypto'
@@ -28,14 +27,14 @@ import type { DealStage, B24Orders } from '../services/b24Orders'
 import { isConfirmedStage, shouldMove, stageCategory, targetStage } from '../../shared/dealFunnels'
 import { OnecError } from '../services/onec'
 import type { ClientStore } from './clients'
-import { cityInText, COPY_GIVE_UP_MS, dealClientName, sendToCrm, type OrderItem, type OrderRowDb, type OrderStore } from './orders'
+import { cityInText, dealClientName, sendToCrm, type OrderItem, type OrderRowDb, type OrderStore } from './orders'
 import { lineChangesNote, onecLinesKey, type OnecLine } from '../../shared/orderLines'
 import { sumMoney } from '../../shared/vat'
 
 export interface OrderSyncDeps {
   orders: OrderStore
   clients: ClientStore
-  b24: Pick<B24Orders, 'createDeal' | 'stages' | 'stagesOf' | 'dealStage' | 'moveDeal' | 'comment' | 'setPaymentDue' | 'clearRobotCopy' | 'dealRowsForSync' | 'dealAmountForSync' | 'dealAutoAmountForSync' | 'commentDealSync' | 'hasDealSyncComment'>
+  b24: Pick<B24Orders, 'createDeal' | 'stages' | 'stagesOf' | 'dealStage' | 'moveDeal' | 'comment' | 'setPaymentDue' | 'dealRowsForSync' | 'dealAmountForSync' | 'dealAutoAmountForSync' | 'commentDealSync' | 'hasDealSyncComment'>
   createOnecOrder: (order: OrderRequestT) => Promise<{ orderGuid: string, number: string, status: OrderStatusT, items: OrderLineFactT[] }>
   schedules: () => Promise<TripSchedule[]>
   /**
@@ -206,8 +205,6 @@ export async function syncOrders(deps: OrderSyncDeps, options: { deferPaymentDue
   if (!options.deferCrmStatus) summary.reported = await reportToCrm(deps, getStages)
   summary.reported += await reportLineChanges(deps)
   if (!options.deferPaymentDue) summary.reported += await reportPaymentDue(deps)
-  // 5. Копия закрытой сделки роботом клиента — без наших товаров (ТЗ 08.12.2026).
-  await clearRobotCopies(deps, now)
   return summary
 }
 
@@ -347,27 +344,6 @@ export async function reportPaymentDue(deps: Pick<OrderSyncDeps, 'orders' | 'b24
     }
     catch (e) {
       console.error(`[orders:sync] payment date ${row.id}: ${errKind(e)}`)
-    }
-  }
-  return n
-}
-
-/**
- * Копии закрытых сделок ЛК роботом клиента — без наших товаров (`clearRobotCopy`; окно копии — от
- * закрытия сделки в портале). Копии нет через час после закрытия заявки в ЛК — больше не ищем.
- * Сделка в портале ещё не закрыта (`open`) — ждём её закрытия до конца суточного окна: это один
- * `crm.item.get` за круг, а копия появится только после закрытия.
- */
-export async function clearRobotCopies(deps: Pick<OrderSyncDeps, 'orders' | 'b24'>, now: Date): Promise<number> {
-  let n = 0
-  for (const row of deps.orders.closedForCopy(now)) {
-    try {
-      const res = await deps.b24.clearRobotCopy(row.deal_id!)
-      if (res === 'cleared') n++
-      if (res === 'cleared' || (res === 'none' && now.getTime() - Date.parse(row.updated_at) > COPY_GIVE_UP_MS)) deps.orders.copyDone(row.id)
-    }
-    catch (e) {
-      console.error(`[orders:sync] robot copy ${row.id}: ${errKind(e)}`)
     }
   }
   return n

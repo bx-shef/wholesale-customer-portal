@@ -6,7 +6,6 @@
  */
 import { sameDealRows, type SyncedDealRow } from '../../shared/dealRowsFromOnec'
 import { chooseDeal, FEEDER_FUNNELS, isKeyDeal, KEY_DEAL_ORIGIN, LK_ORIGINATOR, FUNNEL_A, FUNNEL_B, initialStage, LEGACY_FUNNEL, stageByRole, stageCategory, type ClientDeal, type FunnelStage } from '../../shared/dealFunnels'
-import { neutralizeBb } from '../../shared/cart'
 import { lineAmounts, sumMoney } from '../../shared/vat'
 import { isNotFound, type B24Call } from './b24Access'
 
@@ -46,9 +45,6 @@ export const DEAL_FIELD_PAYMENT_DUE = 'Дата последнего плате�
 
 /** Что дописать в сделку вместе со стадией: причину отказа «из 1С» и дату платежа по остатку. */
 export interface DealExtras { cancelledIn1C?: boolean, paymentDue?: string | null, expectedOriginId?: string, expectedCompanyId?: number, expectedCurrency?: string, expectedStageId?: string }
-
-/** Итог разбора копии сделки роботом клиента. */
-export type CopyResult = 'cleared' | 'none' | 'open'
 
 /** Окно создания копии роботом от закрытия нашей сделки (`movedTime`): робот копирует за секунды. */
 export const COPY_BEFORE_MS = 60_000
@@ -423,70 +419,6 @@ export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
       if (typeof deal[field] === 'string' && deal[field].slice(0, 10) === day) return 'written'
       await call('crm.item.update', { entityTypeId: 2, id: dealId, fields })
       return 'written'
-    },
-
-    /**
-     * Копия закрытой сделки ЛК, которую робот клиента кладёт на «Базу клиентов» (ТЗ 08.12.2026):
-     * робот копирует и товары, а у сделки с товарами сумму считает портал — «Обнуление полей» её
-     * не обнуляет, и следующую заявку такая сделка не примет (с суммой не занимаем).
-     *
-     * Копия — открытая сделка той же компании и воронки на «Базе клиентов», без метки источника,
-     * созданная в окне закрытия нашей (`movedTime` −1 … +10 минут: робот копирует за секунды), с той
-     * же суммой и теми же товарами (название, количество, цена). Подходит ровно одна — убираем сумму,
-     * наш комментарий и товары, а в ленту копии пишем, что убрали. Две и больше — не трогаем ни одну.
-     * `open` — наша сделка ещё не закрыта (копии быть не может), `none` — копии нет или не уверены.
-     */
-    async clearRobotCopy(dealId: number): Promise<CopyResult> {
-      const own = await getDeal(dealId)
-      if (!own || String(own.originatorId ?? '') !== DEAL_ORIGINATOR) return 'none'
-      const sem = String(own.stageSemanticId ?? '')
-      if (sem !== 'S' && sem !== 'F') return 'open'
-      const moved = Date.parse(String(own.movedTime ?? ''))
-      if (Number.isNaN(moved)) return 'none'
-      const from = moved - COPY_BEFORE_MS
-      const to = moved + COPY_AFTER_MS
-      const categoryId = Number(own.categoryId)
-      const base = stageByRole(await getStages(), categoryId, 'base')
-      if (!base) return 'none'
-      const companyId = Number(own.companyId)
-      const ownSum = Math.round((Number(own.opportunity) || 0) * 100)
-      const rows = await call('crm.deal.list', {
-        filter: { COMPANY_ID: companyId, CATEGORY_ID: categoryId, STAGE_ID: base.id, CLOSED: 'N', '>=DATE_CREATE': b24Time(from), '<=DATE_CREATE': b24Time(to) },
-        select: ['ID', 'COMPANY_ID', 'CATEGORY_ID', 'STAGE_ID', 'ORIGINATOR_ID', 'OPPORTUNITY', 'COMMENTS', 'DATE_CREATE'],
-        order: { ID: 'ASC' },
-      }) as Record<string, unknown>[]
-      // Фильтр перепроверяем по ответу: портал мог его проигнорировать.
-      const candidates = rows.filter((r) => {
-        const created = Date.parse(String(r.DATE_CREATE ?? ''))
-        return Number(r.ID) !== dealId && Number(r.COMPANY_ID) === companyId && Number(r.CATEGORY_ID) === categoryId
-          && String(r.STAGE_ID) === base.id && !String(r.ORIGINATOR_ID ?? '') && ownSum > 0
-          && Math.round((Number(r.OPPORTUNITY) || 0) * 100) === ownSum && created >= from && created <= to
-      })
-      if (!candidates.length) return 'none'
-      const want = await rowsOf(dealId)
-      if (!want.key) return 'none'
-      // Без товаров, но с суммой и комментарием нашей — копия, которую прошлый круг не дочистил (сбой
-      // между шагами; сумма и комментарий уходят одним вызовом). Без нашего комментария — не наша.
-      const ownComments = String(own.comments ?? '').trim()
-      const hits: Record<string, unknown>[] = []
-      for (const c of candidates) {
-        const key = (await rowsOf(Number(c.ID))).key
-        const half = key === '' && !!ownComments && String(c.COMMENTS ?? '').trim() === ownComments
-        if (key === want.key || half) hits.push(c)
-      }
-      if (hits.length !== 1) {
-        if (hits.length > 1) console.error(`[b24] deal ${dealId}: ${hits.length} robot copy candidates, none cleared`)
-        return 'none'
-      }
-      const c = hits[0]!
-      const id = Number(c.ID)
-      const sameComments = !!ownComments && String(c.COMMENTS ?? '').trim() === ownComments
-      // Сначала товары (пока они есть, сумму считает портал), потом сумма и комментарий.
-      await call('crm.deal.productrows.set', { id, rows: [] })
-      await call('crm.item.update', { entityTypeId: 2, id, fields: { opportunity: 0, ...(sameComments ? { comments: '' } : {}) } })
-      const list = want.list.map(([name, qty]) => `${name} — ${qty}`).join('; ')
-      await call('crm.timeline.comment.add', { fields: { ENTITY_ID: id, ENTITY_TYPE: 'deal', COMMENT: neutralizeBb(`ЛК убрал из копии закрытой сделки №${dealId} товары и сумму${sameComments ? ' и комментарий заявки' : ''}: ${list}`) } })
-      return 'cleared'
     },
 
     async dealRowsForSync(dealId: number, requestId: string, expected: { companyId: number, currency: string }): Promise<Array<{ PRODUCT_NAME?: string, QUANTITY?: number | string, PRICE?: number | string, TAX_RATE?: number | string | null }> | null> {
