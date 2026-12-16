@@ -45,7 +45,7 @@ export const REASON_CANCELLED_IN_1C = 'Отменен менеджером в 1�
 export const DEAL_FIELD_PAYMENT_DUE = 'Дата последнего платежа'
 
 /** Что дописать в сделку вместе со стадией: причину отказа «из 1С» и дату платежа по остатку. */
-export interface DealExtras { cancelledIn1C?: boolean, paymentDue?: string | null, expectedOriginId?: string }
+export interface DealExtras { cancelledIn1C?: boolean, paymentDue?: string | null, expectedOriginId?: string, expectedCompanyId?: number, expectedCurrency?: string, expectedStageId?: string }
 
 /** Итог разбора копии сделки роботом клиента. */
 export type CopyResult = 'cleared' | 'none' | 'open'
@@ -347,12 +347,15 @@ export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
 
     /** Стадия сделки и, по случаю, причина отказа «из 1С» и дата платежа — одной записью. */
     async moveDeal(dealId: number, stageId: string, extras: DealExtras = {}): Promise<void> {
-      if (extras.paymentDue) {
-        const deal = await getDeal(dealId)
-        if (!deal || deal.originatorId !== DEAL_ORIGINATOR || (extras.expectedOriginId !== undefined && deal.originId !== extras.expectedOriginId)) return
-      }
       const fields = await extraFields(extras)
       if (extras.paymentDue && !Object.values(fields).includes(extras.paymentDue)) throw new Error('Payment date field unavailable')
+      if (extras.paymentDue || extras.expectedOriginId !== undefined) {
+        const deal = await getDeal(dealId)
+        if (!deal || deal.originatorId !== DEAL_ORIGINATOR || (extras.expectedOriginId !== undefined && deal.originId !== extras.expectedOriginId)
+          || (extras.expectedCompanyId !== undefined && Number(deal.companyId) !== extras.expectedCompanyId)
+          || (extras.expectedCurrency !== undefined && deal.currencyId !== extras.expectedCurrency)
+          || (extras.expectedStageId !== undefined && deal.stageId !== extras.expectedStageId)) throw new Error('CRM deal identity or stage changed before update')
+      }
       await call('crm.item.update', { entityTypeId: 2, id: dealId, fields: { stageId, ...fields } })
     },
 
@@ -442,6 +445,15 @@ export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
       return await call('crm.deal.productrows.get', { id: dealId }) as Array<{ PRODUCT_NAME?: string, QUANTITY?: number | string, PRICE?: number | string, TAX_RATE?: number | string | null }>
     },
 
+    async dealAmountForSync(dealId: number, requestId: string, expected: { companyId: number, currency: string }): Promise<number | null> {
+      const deal = await getDeal(dealId)
+      if (!deal || deal.originatorId !== DEAL_ORIGINATOR || deal.originId !== requestId || Number(deal.companyId) !== expected.companyId || deal.currencyId !== expected.currency) return null
+      if (deal.opportunity === null || deal.opportunity === undefined || String(deal.opportunity).trim() === '') throw new Error('CRM amount is unavailable')
+      const amount = Number(deal.opportunity)
+      if (!Number.isFinite(amount) || amount < 0) throw new Error('CRM amount is invalid')
+      return amount
+    },
+
     /** Повтор после потери ответа на комментарий: ищем идентификатор операции в ленте. */
     async hasDealSyncComment(dealId: number, marker: string): Promise<boolean> {
       for (let start = 0; start < 10000; start += 50) {
@@ -459,6 +471,7 @@ export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
       const deal = await getDeal(dealId)
       if (!deal || deal.originatorId !== DEAL_ORIGINATOR || deal.originId !== requestId || Number(deal.companyId) !== expected.companyId || deal.currencyId !== expected.currency) return 'skip'
       if (deal.isManualOpportunity !== 'N') throw new DealRowsMismatchError('CRM manual amount is enabled or unknown')
+      if (deal.opportunity === null || deal.opportunity === undefined || String(deal.opportunity).trim() === '' || !Number.isFinite(Number(deal.opportunity))) throw new DealRowsMismatchError('CRM amount is unavailable')
       const readRows = async () => await call('crm.deal.productrows.get', { id: dealId }) as Array<{
         PRODUCT_NAME?: string
         QUANTITY?: number | string
@@ -466,17 +479,20 @@ export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
         TAX_RATE?: number | string | null
       }>
       const before = await readRows()
-      if (sameDealRows(rows, before)) {
-        const totalCents = rows.reduce((sum, row) => sum + Math.round(row.PRICE * row.QUANTITY * 100), 0)
-        if (Math.round(Number(deal.opportunity) * 100) !== totalCents) throw new DealRowsMismatchError('CRM amount differs from synchronized rows')
-        return 'same'
-      }
+      const totalCents = rows.reduce((sum, row) => sum + Math.round(row.PRICE * row.QUANTITY * 100), 0)
+      if (sameDealRows(rows, before) && Math.round(Number(deal.opportunity) * 100) === totalCents) return 'same'
       const beforeWrite = await getDeal(dealId)
       if (!beforeWrite || beforeWrite.originatorId !== DEAL_ORIGINATOR || beforeWrite.originId !== requestId || Number(beforeWrite.companyId) !== expected.companyId || beforeWrite.currencyId !== expected.currency || beforeWrite.isManualOpportunity !== 'N') return 'skip'
-      await call('crm.deal.productrows.set', { id: dealId, rows })
+      if (rows.length || !sameDealRows(rows, before)) await call('crm.deal.productrows.set', { id: dealId, rows })
+      if (!rows.length) {
+        const emptyDeal = await getDeal(dealId)
+        if (!emptyDeal || emptyDeal.originatorId !== DEAL_ORIGINATOR || emptyDeal.originId !== requestId || Number(emptyDeal.companyId) !== expected.companyId || emptyDeal.currencyId !== expected.currency || emptyDeal.isManualOpportunity !== 'N') {
+          throw new DealRowsMismatchError('CRM deal identity changed after clearing rows')
+        }
+        if (Math.round(Number(emptyDeal.opportunity) * 100) !== 0) await call('crm.item.update', { entityTypeId: 2, id: dealId, fields: { opportunity: 0, isManualOpportunity: 'N' } })
+      }
       const after = await readRows()
       const confirmed = await getDeal(dealId)
-      const totalCents = rows.reduce((sum, row) => sum + Math.round(row.PRICE * row.QUANTITY * 100), 0)
       if (!confirmed || confirmed.originatorId !== DEAL_ORIGINATOR || confirmed.originId !== requestId || Number(confirmed.companyId) !== expected.companyId || confirmed.currencyId !== expected.currency
         || !sameDealRows(rows, after) || Math.round(Number(confirmed.opportunity) * 100) !== totalCents) {
         throw new DealRowsMismatchError('CRM did not confirm synchronized rows and amount')

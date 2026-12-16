@@ -56,4 +56,24 @@ describe('сохранение товарных строк сделки', () => 
     expect(writes).toBe(0)
   })
 
+
+  it('снимает полностью отменённый заказ и подтверждает нулевую сумму', async () => {
+    let stored = [...rows]
+    let amount = 798.34
+    let updates = 0
+    const api = createB24Orders(async (method, params) => {
+      if (method === 'crm.item.get') return { item: { originatorId: DEAL_ORIGINATOR, originId: 'req', companyId: 1, currencyId: 'BYN', isManualOpportunity: 'N', opportunity: amount } }
+      if (method === 'crm.deal.productrows.get') return stored
+      if (method === 'crm.deal.productrows.set') { stored = params.rows as SyncedDealRow[]; return true }
+      if (method === 'crm.item.update') { amount = 0; updates++; return { item: {} } }
+      throw new Error(method)
+    })
+    const expected = { companyId: 1, currency: 'BYN' }
+    expect(await api.syncDealRows(11, 'req', [], expected)).toBe('changed')
+    expect(stored).toEqual([])
+    expect(amount).toBe(0)
+    expect(await api.syncDealRows(11, 'req', [], expected)).toBe('same')
+    expect(updates).toBe(1)
+  })
+
 })

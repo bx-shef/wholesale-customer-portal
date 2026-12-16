@@ -29,7 +29,10 @@ export function dealRowsFromOnec(
     throw new Error('Некорректный товар или количество в 1С')
   }
   const active = lines.filter(line => !line.cancelled && line.qty > 0)
-  if (!active.length) throw new Error('Нет подтверждённых активных позиций для записи')
+  if (!active.length) {
+    if (lines.every(line => line.cancelled)) return []
+    throw new Error('Нет подтверждённых активных позиций для записи')
+  }
   return active.map((line, index) => {
     const item = lookup(line.guid)
     if (!item?.name) throw new Error('Не найдено название товара из 1С')
@@ -65,6 +68,7 @@ export function sameDealRows(expected: SyncedDealRow[], actual: Array<{
   PRICE?: number | string
   TAX_RATE?: number | string | null
   PRICE_NETTO?: number | string | null
+  PRICE_EXCLUSIVE?: number | string | null
   TAX_INCLUDED?: string
 }>): boolean {
   if (expected.length !== actual.length) return false
@@ -74,11 +78,13 @@ export function sameDealRows(expected: SyncedDealRow[], actual: Array<{
     const qty = Number(got.QUANTITY)
     const price = Number(got.PRICE)
     const net = got.PRICE_NETTO === null || got.PRICE_NETTO === undefined ? Number.NaN : Number(got.PRICE_NETTO)
+    const exclusive = got.PRICE_EXCLUSIVE === null || got.PRICE_EXCLUSIVE === undefined ? Number.NaN : Number(got.PRICE_EXCLUSIVE)
     const rate = got.TAX_RATE === null || got.TAX_RATE === undefined ? Number.NaN : Number(got.TAX_RATE)
-    return Number.isFinite(qty) && Number.isFinite(price) && Number.isFinite(rate) && Number.isFinite(net) && got.TAX_INCLUDED === row.TAX_INCLUDED
+    return Number.isFinite(qty) && Number.isFinite(price) && Number.isFinite(rate) && Number.isFinite(net) && Number.isFinite(exclusive) && got.TAX_INCLUDED === row.TAX_INCLUDED
       && Math.abs(qty - row.QUANTITY) < 0.000001
       && Math.abs(rate - row.TAX_RATE) < 0.000001
       && Math.round(net * qty * 100) === Math.round(row.PRICE_NETTO * row.QUANTITY * 100)
+      && Math.round(exclusive * qty * 100) === Math.round(row.PRICE_EXCLUSIVE * row.QUANTITY * 100)
       && Math.round(price * qty * 100) === Math.round(row.PRICE * row.QUANTITY * 100)
   })
 }

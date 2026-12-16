@@ -16,7 +16,7 @@ import { createHash } from 'node:crypto'
 import { reserveQuantities } from '../../shared/orderReserve'
 import { OrderCreated, OrderRequest, type OrderStatusRowT, type OrderStatusT } from '../../shared/onec/schemas'
 import type { z } from 'zod'
-import { OnecError } from './onec'
+import { OnecCashReceiptError, OnecDeletedOrderError, OnecError } from './onec'
 import { lineAmounts, sumMoney } from '../../shared/vat'
 import { assertGuid, currencyCode, EMPTY_REF, ONEC_TZ, orFilters, type ODataClient } from './onecOdata'
 import { addressGuid, agreementActive, listAll, type ContactRow } from './onecOdataClients'
@@ -266,6 +266,7 @@ export function orderStatusRow(d: OrderDocRow, changedAt: string, state?: string
   return {
     orderGuid: d.Ref_Key.toLowerCase(),
     externalId: mark.slice(ORDER_MARK.length),
+    ...(ref(d.Партнер_Key) ? { clientGuid: ref(d.Партнер_Key)! } : {}),
     number: (d.Number ?? '').trim() || d.Ref_Key,
     status,
     shipmentDate: ship,
@@ -378,7 +379,7 @@ export async function createOdataOrder(client: ODataClient, input: z.input<typeo
 export async function readOrderStatuses(client: ODataClient, now: Date): Promise<Array<{ row: OrderStatusRowT, version: string }>> {
   const since = new Date(now.getTime() - ORDER_STATUS_DAYS * 86_400_000 + 3 * 3_600_000).toISOString().slice(0, 19)
   const docs = await listAll<OrderDocRow>(client, ORDER_SET, {
-    $select: 'Ref_Key,Number,Date,DataVersion,DeletionMark,Posted,Статус,НомерПоДаннымКлиента,ДатаОтгрузки,Комментарий',
+    $select: 'Ref_Key,Number,Date,DataVersion,DeletionMark,Posted,Статус,НомерПоДаннымКлиента,ДатаОтгрузки,Комментарий,Партнер_Key',
     $filter: `Date ge datetime'${since}' and startswith(НомерПоДаннымКлиента, '${ORDER_MARK}')`,
   })
   // Состояния заказов — один раз на прогон и только там, где они что-то меняют: проведённый,
@@ -784,22 +785,28 @@ export async function readOrderLines(client: ODataClient, orders: string[]): Pro
  */
 export async function readCompleteOrderLines(client: ODataClient, orderGuid: string, expected: { orderId: number, dealId: number, clientGuid: string, currency: string }): Promise<NonNullable<OrderStatusRowT['lines']>> {
   const order = assertGuid(orderGuid).toLowerCase()
-  const readDoc = () => client.getPath<{ Ref_Key: string, DeletionMark?: boolean, СуммаДокумента?: number, DataVersion?: string, Комментарий?: string, НомерПоДаннымКлиента?: string, Партнер_Key?: string, Валюта_Key?: string, Товары?: OrderLineRow[] }>(
+  const readDoc = () => client.getPath<{ Ref_Key: string, DeletionMark?: boolean, СуммаДокумента?: number, DataVersion?: string, Комментарий?: string, Posted?: boolean, Статус?: string, НомерПоДаннымКлиента?: string, Партнер_Key?: string, Валюта_Key?: string, Товары?: OrderLineRow[] }>(
     `${encodeURIComponent('Document_ЗаказКлиента')}(guid'${order}')`, 'Document_ЗаказКлиента',
   )
   const doc = await readDoc()
-  if (doc.Ref_Key?.toLowerCase() !== order || doc.DeletionMark !== false) throw new OnecError('contract', '1C order not found or deleted')
+  if (doc.Ref_Key?.toLowerCase() !== order || typeof doc.DeletionMark !== 'boolean') throw new OnecError('contract', '1C order not found or deleted')
   if (![orderMarker(String(expected.orderId)), orderMarker(String(expected.dealId))].includes(doc.НомерПоДаннымКлиента ?? '') || ref(doc.Партнер_Key) !== expected.clientGuid.toLowerCase()) {
     throw new OnecError('contract', '1C order does not match request or client')
   }
   if (!doc.DataVersion) throw new OnecError('contract', '1C document version unavailable')
-  const rows = doc.Товары
-  if (!Array.isArray(rows) || !rows.length) throw new OnecError('contract', '1C order lines unavailable or empty')
-  if (rows.some(row => row.Отменено && ref(row.ПричинаОтмены_Key) === '28da17d6-90fb-11ea-9528-00155d008d00')) throw new OnecError('contract', '1C cash receipt order requires review')
   const currencyKey = ref(doc.Валюта_Key)
   if (!currencyKey) throw new OnecError('contract', '1C currency unavailable')
   const currency = await client.getPath<{ Ref_Key: string, Code?: string, Description?: string }>(`${encodeURIComponent('Catalog_Валюты')}(guid'${assertGuid(currencyKey)}')`, 'Catalog_Валюты')
   if (currency.Ref_Key?.toLowerCase() !== currencyKey || currencyCode(currency.Code, currency.Description) !== expected.currency.toUpperCase()) throw new OnecError('contract', '1C currency differs from request')
+  if (doc.DeletionMark) {
+    const after = await readDoc()
+    if (after.Ref_Key?.toLowerCase() !== order || after.DeletionMark !== true || after.DataVersion !== doc.DataVersion) {
+      throw new OnecError('contract', '1C deleted document changed while reading')
+    }
+    throw new OnecDeletedOrderError()
+  }
+  const rows = doc.Товары
+  if (!Array.isArray(rows) || !rows.length) throw new OnecError('contract', '1C order lines unavailable or empty')
   const keys = [...new Set(rows.map(row => ref(row.СтавкаНДС_Key)).filter((key): key is string => !!key))]
   const rates = new Map<string, number>()
   for (const key of keys) {
@@ -824,6 +831,7 @@ export async function readCompleteOrderLines(client: ODataClient, orderGuid: str
     || typeof row.Количество !== 'number' || !Number.isFinite(row.Количество) || row.Количество < 0
     || typeof row.Цена !== 'number' || !Number.isFinite(row.Цена) || row.Цена < 0
     || typeof row.Отменено !== 'boolean'
+    || (row.Отменено && (typeof row.ПричинаОтмены_Key !== 'string' || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(row.ПричинаОтмены_Key)))
     || (row.Количество === 0 && row.Отменено === false && (row.СуммаСНДС !== 0 || row.Сумма !== 0 || row.СуммаНДС !== 0))
     || typeof row.СуммаСНДС !== 'number' || !Number.isFinite(row.СуммаСНДС)
     || typeof row.Сумма !== 'number' || !Number.isFinite(row.Сумма)
@@ -837,6 +845,14 @@ export async function readCompleteOrderLines(client: ODataClient, orderGuid: str
   }
   const activeTotal = rows.filter(row => !row.Отменено).reduce((sum, row) => sum + Math.round(row.СуммаСНДС! * 100), 0)
   if (activeTotal !== Math.round(total * 100)) throw new OnecError('contract', '1C order rows do not match document total')
+  if (rows.every(row => row.Отменено) && (doc.Posted !== true || (doc.Статус ?? '').trim() !== 'Закрыт')) throw new OnecError('contract', '1C cancelled order status is not confirmed')
+  if (rows.some(row => row.Отменено && ref(row.ПричинаОтмены_Key) === '28da17d6-90fb-11ea-9528-00155d008d00')) {
+    const completeCashSale = doc.Posted === true && (doc.Статус ?? '').trim() === 'Закрыт'
+      && /(?:^|\s)#касса(?=\s|$)/iu.test(doc.Комментарий ?? '') && rows.every(row => row.Отменено === true)
+    if (!completeCashSale) throw new OnecError('contract', '1C partial cash receipt requires review')
+    throw new OnecCashReceiptError(orderLinesOf(rows.map(row => ref(row.ПричинаОтмены_Key) === '28da17d6-90fb-11ea-9528-00155d008d00'
+      ? { ...row, Отменено: false, soldByCashReceipt: true } : row)))
+  }
   return orderLinesOf(rows)
 }
 /** Строки 1С → строки контракта; без товара — пропуск. */

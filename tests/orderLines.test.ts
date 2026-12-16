@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { hasLineChanges, lineChangesNote, mergeOrderLines, onecLinesKey, type OnecLine, type RequestLine } from '../shared/orderLines'
+import { hasLineChanges, hasLineTotalChanges, lineChangesNote, mergeOrderLines, onecLinesKey, type OnecLine, type RequestLine } from '../shared/orderLines'
 
 const G = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`
 const req: RequestLine[] = [
@@ -28,6 +28,15 @@ describe('mergeOrderLines', () => {
   it('один товар двумя строками в 1С — складываются; цена изменилась — отметка цены', () => {
     const shown = mergeOrderLines(req.slice(0, 1), [line(G(1), 2, 9, 21.6), line(G(1), 3, 9, 32.4)])
     expect(shown[0]).toMatchObject({ change: 'price', qty: 5, total: 54, wasPrice: 9.53 })
+  })
+
+  it('видит перераспределение суммы между товарами при неизменном итоге заказа', () => {
+    const original = req.map(item => ({ ...item, vatRate: 20 }))
+    const shown = mergeOrderLines(original, [line(G(1), 5, 9.53, 58.18), line(G(2), 2, 4, 8.6)])
+    expect(shown.map(item => item.change)).toEqual(['same', 'same'])
+    expect(hasLineTotalChanges(original, shown)).toBe(true)
+    const unchanged = mergeOrderLines(original, [line(G(1), 5, 9.53, 57.18), line(G(2), 2, 4, 9.6)])
+    expect(hasLineTotalChanges(original, unchanged)).toBe(false)
   })
 
   it('добавленный без каталога — «Товар из заказа»', () => {

@@ -35,6 +35,18 @@ export class OnecError extends Error {
   }
 }
 
+/** Подтверждённая пометка удаления заказа без разрешения менять его товары. */
+export class OnecDeletedOrderError extends OnecError {
+  constructor() { super('contract', '1C order is deleted') }
+}
+
+/** Подтверждённая выдача через кассу: строки нельзя трактовать как обычную отмену. */
+export class OnecCashReceiptError extends OnecError {
+  constructor(readonly lines: NonNullable<import('../../shared/onec/schemas').OrderStatusRowT['lines']>) {
+    super('contract', '1C cash receipt order requires review')
+  }
+}
+
 export interface OnecLogEntry {
   method: string
   path: string

@@ -46,6 +46,9 @@ describe('синхронизация заявок', () => {
         dealStage: vi.fn(async (id: number) => (id in stageOf ? stageOf[id]! : 'C9:NEW')),
         moveDeal: vi.fn(async () => {}),
         comment: vi.fn(async () => {}),
+        dealRowsForSync: vi.fn(async () => []),
+        commentDealSync: vi.fn(async () => {}),
+        hasDealSyncComment: vi.fn(async () => false),
         setPaymentDue: vi.fn(async (): Promise<'written' | 'skip' | 'nofield'> => 'written'),
         clearRobotCopy: vi.fn(async (): Promise<'cleared' | 'none' | 'open'> => 'none'),
       },
@@ -247,6 +250,17 @@ describe('синхронизация заявок', () => {
       expect(deps.orders.byId(id)).toMatchObject({ status: 'shipped', shipment_date: '2026-10-16', onec_order_guid: g(900) })
     })
 
+    it('не применяет статус и состав чужого клиента при проверке OData', async () => {
+      const id = await confirmed()
+      const before = deps.orders.byId(id)!
+      const row = status('delivered', { externalId: String(id), clientGuid: g(999), lines: [{ itemGuid: g(1), qty: 1, price: 1, total: 1, cancelled: false }] })
+      expect(applyOnecStatuses([row], deps, { requireOwnership: true, skipLineStorage: true })).toBe(0)
+      expect(deps.orders.byId(id)!.status).toBe(before.status)
+      expect(deps.orders.byId(id)!.onec_lines).toBe(before.onec_lines)
+      expect(applyOnecStatuses([{ ...row, clientGuid: g(100) }], deps, { requireOwnership: true, skipLineStorage: true })).toBe(1)
+      expect(deps.orders.byId(id)!.onec_lines).toBe(before.onec_lines)
+    })
+
     it('состав из 1С (2797): первый — без заметки, даже если отличается; правка — заметка в сделку один раз', async () => {
       const id = await confirmed()
       const row = deps.orders.byId(id)!
@@ -262,7 +276,7 @@ describe('синхронизация заявок', () => {
       applyOnecStatuses([status('new', { lines: [{ ...same[0]!, qty: same[0]!.qty + 1 }, ...same.slice(1)] })], deps)
       expect(deps.orders.byId(id)!.lines_note).toMatch(/^Заказ изменён в 1С: .*кол-во/)
       expect(await reportLineChanges(deps)).toBe(1)
-      expect(deps.b24.comment).toHaveBeenCalledWith(501, expect.stringMatching(/^Заказ изменён в 1С/))
+      expect(deps.b24.commentDealSync).toHaveBeenCalledWith(501, draft(1).requestId, { companyId: 7, currency: 'BYN' }, expect.stringMatching(/^Заказ изменён в 1С/))
       expect(deps.orders.byId(id)!.lines_note).toBeNull()
       expect(await reportLineChanges(deps)).toBe(0)
     })
@@ -304,6 +318,16 @@ describe('синхронизация заявок', () => {
       const calls = deps.b24.comment.mock.calls.length
       expect(await reportToCrm(deps, async () => stages)).toBe(0)
       expect(deps.b24.comment.mock.calls.length).toBe(calls)
+    })
+
+    it('не закрывает сделку до подтверждения её товарной части', async () => {
+      const id = await confirmed()
+      applyOnecStatuses([status('delivered')], deps)
+      deps.b24.moveDeal.mockClear()
+      expect(await reportToCrm(deps, async () => stages, new Set())).toBe(0)
+      expect(deps.b24.moveDeal).not.toHaveBeenCalled()
+      expect(await reportToCrm(deps, async () => stages, new Set([id]))).toBe(1)
+      expect(deps.b24.moveDeal).toHaveBeenCalledWith(501, 'C9:WON', expect.objectContaining({ cancelledIn1C: false, expectedCompanyId: 7, expectedCurrency: 'BYN' }))
     })
 
     it('«Схема 1» (воронка C2): статус 1С двигает стадию только вперёд, закрытую сделку не трогает', async () => {

@@ -23,20 +23,34 @@ export function runOrderSync() {
     if (!onecOrders) return { ...summary, statuses: 0, statusRun: 'skipped' as const }
     // Статусы 1С → база (курсор зависит только от записи в базу), затем сразу — в сделки.
     let applied = 0
+    const state = useDb()
     const onec = useOnec()
     const run = await runFlow<OrderStatusRowT>({
       name: 'orders',
       key: r => r.orderGuid.toLowerCase(),
       load: p => onec.orderStatus(p),
       consume: async (rows) => {
-        applied = applyOnecStatuses(rows, deps, { suppressLineNote: !!onec.completeOrderLines })
+        for (const row of rows) {
+          const order = deps.orders.findForStatus(row.orderGuid)
+          if (!order || !row.clientGuid || row.clientGuid.toLowerCase() !== order.client_guid.toLowerCase()
+            || ![String(order.id), String(order.deal_id)].includes(row.externalId)
+            || !row.lines?.some(line => line.reservedQty !== undefined)) continue
+          const snapshot = row.lines.filter(line => line.reservedQty !== undefined).map(line => ({
+            itemGuid: line.itemGuid, lineNumber: line.lineNumber, qty: line.qty, reservedQty: line.reservedQty,
+          }))
+          state.prepare(`INSERT INTO app_state (key, value, updated_at) VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`)
+            .run(`deal-rows-reserve:${order.id}`, JSON.stringify(snapshot), new Date().toISOString())
+        }
+        applied = applyOnecStatuses(rows, deps, { suppressLineNote: !!onec.completeOrderLines, skipLineStorage: !!onec.completeOrderLines, requireOwnership: !!onec.completeOrderLines })
       },
     }, sqliteSyncStore(useDb()))
     if (run.status === 'failed') console.error(`[sync:orders] statuses: ${run.error}`)
     if (run.status === 'done') {
       // После отказа 1С ранее сохранённая дата может быть устаревшей.
+      let eligible: ReadonlySet<number> | undefined
       if (onec.completeOrderLines) {
-        await syncDealRowsBatch(useDb(), deps.b24, (guid, expected) => onec.completeOrderLines!(guid, expected), (guid) => {
+        const dealResult = await syncDealRowsBatch(useDb(), deps.b24, (guid, expected) => onec.completeOrderLines!(guid, expected), (guid) => {
           const item = useCatalog().item(guid)
           return item ? { name: item.name, sku: item.sku, unit: item.unit } : undefined
         }, (guid, lines) => {
@@ -44,14 +58,19 @@ export function runOrderSync() {
           if (!order) return
           // Резерв приходит отдельным обменом; сохраняем его только у неизменившейся строки.
           const previous = order.onec_lines ? JSON.parse(order.onec_lines) as import('../../shared/orderLines').OnecLine[] : []
+          const saved = state.prepare('SELECT value FROM app_state WHERE key = ?').get(`deal-rows-reserve:${order.id}`) as { value: string } | undefined
+          const reserves = saved ? JSON.parse(saved.value) as Array<{ itemGuid: string, lineNumber?: string, qty: number, reservedQty: number }> : []
           const withReserve = lines.map((line) => {
-            const match = previous.find(old => old.guid === line.itemGuid.toLowerCase() && old.lineNumber === line.lineNumber && old.qty === line.qty)
-            return match?.reservedQty === undefined ? line : { ...line, reservedQty: match.reservedQty }
+            const fresh = reserves.find(old => old.itemGuid.toLowerCase() === line.itemGuid.toLowerCase() && old.lineNumber === line.lineNumber && old.qty === line.qty)
+            const previousMatch = previous.find(old => old.guid === line.itemGuid.toLowerCase() && old.lineNumber === line.lineNumber && old.qty === line.qty)
+            const reservedQty = fresh?.reservedQty ?? previousMatch?.reservedQty
+            return reservedQty === undefined ? line : { ...line, reservedQty }
           })
           applyOnecLines(order, withReserve, deps.orders, { suppressNote: true })
         })
+        eligible = new Set(dealResult.statusEligible)
       }
-      summary.reported += await reportToCrm(deps, () => deps.b24.stages())
+      summary.reported += await reportToCrm(deps, () => deps.b24.stages(), eligible)
       summary.reported += await reportPaymentDue(deps)
     }
     return { ...summary, statuses: applied, statusRun: run.status }

@@ -28,6 +28,7 @@ describe('строки 1С для сделки', () => {
     expect(sameDealRows(expected, [{ ...row, PRICE: 8.32 }])).toBe(false)
     expect(sameDealRows(expected, [{ ...row, QUANTITY: 95 }])).toBe(false)
     expect(sameDealRows(expected, [{ ...row, TAX_RATE: 10 }])).toBe(false)
+    expect(sameDealRows(expected, [{ ...row, PRICE_EXCLUSIVE: 0 }])).toBe(false)
     expect(sameDealRows(expected, [{ ...row, PRODUCT_NAME: 'Другой' }])).toBe(false)
     expect(sameDealRows(expected, [{ ...row, MEASURE_NAME: 'кг' }])).toBe(false)
     expect(sameDealRows(expected, [{ ...row, PRODUCT_ID: 42 }])).toBe(false)
@@ -41,6 +42,6 @@ describe('строки 1С для сделки', () => {
     expect(text).toContain('Товар (A): добавлен')
   })
   it('не отправляет отменённые позиции', () => {
-    expect(() => dealRowsFromOnec([{ ...line, cancelled: true }], lookup)).toThrow()
+    expect(dealRowsFromOnec([{ ...line, cancelled: true }], lookup)).toEqual([])
   })
 })
