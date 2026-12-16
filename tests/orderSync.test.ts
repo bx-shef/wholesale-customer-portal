@@ -566,33 +566,14 @@ describe('синхронизация заявок', () => {
       expect(deps.b24.clearRobotCopy).not.toHaveBeenCalled()
     })
 
-    it('начинает окно копии до комментария, даже если лента недоступна', async () => {
+    it('повтор статуса не запускает очистку уже проверенной копии', async () => {
       const id = await confirmed()
       applyOnecStatuses([status('delivered')], deps)
-      const previous = Date.parse(deps.orders.byId(id)!.updated_at)
-      deps.now = () => new Date(previous + 26 * 60 * 60_000)
       deps.orders.copyDone(id)
-      deps.b24.comment.mockRejectedValueOnce(new Error('offline'))
-      const log = vi.spyOn(console, 'error').mockImplementation(() => {})
-      try {
-        expect(await reportToCrm(deps, async () => stages)).toBe(0)
-        expect(deps.orders.byId(id)).toMatchObject({ copy_done: 0, updated_at: deps.now().toISOString() })
-        await clearRobotCopies(deps, new Date(deps.now().getTime() + 2 * 60_000))
-        expect(deps.orders.byId(id)!.copy_done).toBe(0)
-      }
-      finally { log.mockRestore() }
-    })
-
-    it('даёт роботу окно очистки после задержанного закрытия сделки', async () => {
-      const id = await confirmed()
-      applyOnecStatuses([status('delivered')], deps)
-      const originalClose = Date.parse(deps.orders.byId(id)!.updated_at)
-      deps.now = () => new Date(originalClose + 26 * 60 * 60_000)
       await reportToCrm(deps, async () => stages)
-      expect(deps.orders.byId(id)!.updated_at).toBe(deps.now().toISOString())
-      deps.b24.clearRobotCopy.mockResolvedValueOnce('cleared')
-      expect(await clearRobotCopies(deps, new Date(deps.now().getTime() + 60_000))).toBe(1)
       expect(deps.orders.byId(id)!.copy_done).toBe(1)
+      await clearRobotCopies(deps, deps.now())
+      expect(deps.b24.clearRobotCopy).not.toHaveBeenCalled()
     })
 
     it('копия найдена и очищена — заявка отмечена сразу; сбой CRM — повтор', async () => {

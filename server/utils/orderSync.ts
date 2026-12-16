@@ -302,7 +302,6 @@ export async function reportToCrm(deps: Pick<OrderSyncDeps, 'orders' | 'b24' | '
       const target = current && targetStage(all, current.categoryId, status)
       // Отмена из 1С — с причиной «Отменен менеджером в 1С» (ТЗ 08.12.2026): в отчётах клиента
       // отказ без причины не учитывается. Сделку, закрытую раньше менеджером, не трогаем.
-      let stageMoved = false
       if (target && shouldMove(current, target)) {
         const paymentDue = (status === 'shipped' || status === 'delivered') && row.payment_due
         await deps.b24.moveDeal(row.deal_id!, target.id, {
@@ -310,10 +309,6 @@ export async function reportToCrm(deps: Pick<OrderSyncDeps, 'orders' | 'b24' | '
           ...(paymentDue ? { paymentDue, expectedOriginId: row.request_id } : {}),
           ...(eligible ? { expectedOriginId: row.request_id, expectedCompanyId: row.company_id, expectedCurrency: row.currency, expectedStageId: stageId! } : {}),
         })
-        stageMoved = true
-      }
-      if ((status === 'delivered' || status === 'cancelled') && (stageMoved || current?.semantics === 'success' || current?.semantics === 'failure')) {
-        deps.orders.copyStageSeen(row.id, (deps.now?.() ?? new Date()).toISOString())
       }
       const number = neutralizeBb(row.onec_number ?? '')
       const receipt = status === 'delivered' && row.onec_lines && (JSON.parse(row.onec_lines) as OnecLine[]).some(l => l.soldByCashReceipt)
@@ -326,7 +321,7 @@ export async function reportToCrm(deps: Pick<OrderSyncDeps, 'orders' | 'b24' | '
         if (!await deps.b24.hasDealSyncComment(row.deal_id!, marker)) await deps.b24.commentDealSync(row.deal_id!, row.request_id, expected, `${text} ${marker}`)
       }
       else await deps.b24.comment(row.deal_id!, text)
-      deps.orders.crmReported(row.id, status, (deps.now?.() ?? new Date()).toISOString())
+      deps.orders.crmReported(row.id, status)
       reported++
     }
     catch (e) {
