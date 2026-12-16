@@ -543,7 +543,12 @@ export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
       }>
       const before = await readRows()
       const totalCents = rows.reduce((sum, row) => sum + Math.round(row.PRICE * row.QUANTITY * 100), 0)
-      if (sameDealRows(rows, before) && Math.round(Number(deal.opportunity) * 100) === totalCents) return 'same'
+      if (sameDealRows(rows, before) && Math.round(Number(deal.opportunity) * 100) === totalCents) {
+        const confirmed = await getDeal(dealId)
+        if (!confirmed || confirmed.originatorId !== DEAL_ORIGINATOR || confirmed.originId !== requestId || Number(confirmed.companyId) !== expected.companyId || confirmed.currencyId !== expected.currency || confirmed.isManualOpportunity !== 'N'
+          || confirmed.opportunity === null || confirmed.opportunity === undefined || String(confirmed.opportunity).trim() === '' || !Number.isFinite(Number(confirmed.opportunity)) || Math.round(Number(confirmed.opportunity) * 100) !== totalCents) return 'skip'
+        return 'same'
+      }
       const beforeWrite = await getDeal(dealId)
       if (!beforeWrite || beforeWrite.originatorId !== DEAL_ORIGINATOR || beforeWrite.originId !== requestId || Number(beforeWrite.companyId) !== expected.companyId || beforeWrite.currencyId !== expected.currency || beforeWrite.isManualOpportunity !== 'N') return 'skip'
       if (beforeWrite.opportunity === null || beforeWrite.opportunity === undefined || String(beforeWrite.opportunity).trim() === '' || !Number.isFinite(Number(beforeWrite.opportunity))) throw new DealRowsMismatchError('CRM amount is unavailable before write')
