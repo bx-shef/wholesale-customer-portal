@@ -80,3 +80,30 @@ describe('очередь синхронизации сделки', () => {
     db.close()
   })
 })
+
+describe('доставка подтверждённого комментария', () => {
+  it('отправляет комментарий даже при недоступной 1С и не записывает товары повторно', async () => {
+    const db = new DatabaseSync(':memory:')
+    db.exec(`CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE order_request (id INTEGER, deal_id INTEGER, request_id TEXT, onec_order_guid TEXT, client_guid TEXT, company_id INTEGER, currency TEXT);
+      INSERT INTO order_request VALUES (30, 68408, 'request', 'guid', 'client', 1, 'BYN')`)
+    db.prepare('INSERT INTO app_state VALUES (?, ?, ?)').run('deal-rows-sync:30', JSON.stringify({ marker: 'marker', text: 'синхронизировано marker', rows: desired, confirmed: true }), 'now')
+    const comments: string[] = []
+    let writes = 0
+    const api: DealSyncApi = {
+      dealRowsForSync: async () => desired,
+      syncDealRows: async () => { writes++; return 'changed' },
+      hasDealSyncComment: async () => false,
+      commentDealSync: async (_id, _request, _expected, text) => { comments.push(text) },
+    }
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const result = await syncDealRowsBatch(db, api, async () => { throw new Error('1C unavailable') }, () => undefined)
+      expect(result.failed).toBe(1)
+      expect(comments).toEqual(['синхронизировано marker'])
+      expect(writes).toBe(0)
+      expect(db.prepare("SELECT value FROM app_state WHERE key='deal-rows-sync:30'").get()).toBeUndefined()
+    }
+    finally { log.mockRestore(); db.close() }
+  })
+})
