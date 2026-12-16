@@ -487,7 +487,7 @@ export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
       }
     },
     /** Заменить товары только в сделке этой заявки и подтвердить результат чтением. */
-    async syncDealRows(dealId: number, requestId: string, rows: SyncedDealRow[], expected: { companyId: number, currency: string, copyDone?: number }): Promise<'changed' | 'same' | 'skip'> {
+    async syncDealRows(dealId: number, requestId: string, rows: SyncedDealRow[], expected: { companyId: number, currency: string }): Promise<'changed' | 'same' | 'skip'> {
       const deal = await getDeal(dealId)
       if (!deal || deal.originatorId !== DEAL_ORIGINATOR || deal.originId !== requestId || Number(deal.companyId) !== expected.companyId || deal.currencyId !== expected.currency) return 'skip'
       if (deal.isManualOpportunity !== 'N') throw new DealRowsMismatchError('CRM manual amount is enabled or unknown')

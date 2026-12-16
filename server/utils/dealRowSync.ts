@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import { describeDealRowChanges, sameDealRows, type DealRowSummary, type SyncedDealRow } from '../../shared/dealRowsFromOnec'
+import { dealRowsFromOnec, describeDealRowChanges, sameDealRows, type DealRowSummary, type ProductIdentity, type SyncedDealRow } from '../../shared/dealRowsFromOnec'
 import { neutralizeBb } from '../../shared/cart'
 import { DealRowsMismatchError } from '../services/b24Orders'
 import { OnecCashReceiptError, OnecDeletedOrderError } from '../services/onec'
@@ -113,7 +113,7 @@ export async function deliverPendingDealCommentsBatch(db: DatabaseSync, api: Dea
 export async function reconcileDeal(
   db: DatabaseSync,
   api: DealSyncApi,
-  order: { id: number, dealId: number, requestId: string, companyId: number, currency: string, copyDone?: number },
+  order: { id: number, dealId: number, requestId: string, companyId: number, currency: string },
   desired: SyncedDealRow[],
 ): Promise<'same' | 'changed' | 'skip'> {
   const key = `deal-rows-sync:${order.id}`
@@ -157,6 +157,16 @@ export async function reconcileDeal(
   return 'changed'
 }
 
+function prepareRows(
+  lines: NonNullable<import('../../shared/onec/schemas').OrderStatusRowT['lines']>,
+  lookup: (guid: string) => ProductIdentity | undefined,
+): SyncedDealRow[] {
+  return dealRowsFromOnec(lines.map(line => ({
+    guid: line.itemGuid, qty: line.qty, price: line.price, total: line.total, cancelled: line.cancelled,
+    netTotal: line.netTotal, vatAmount: line.vatAmount, vatRate: line.vatRate,
+  })), lookup)
+}
+
 /** Не больше пяти прямых проверок за цикл; очередь проходит по всем связанным заявкам. */
 export async function syncDealRowsBatch(
   db: DatabaseSync,
@@ -167,9 +177,9 @@ export async function syncDealRowsBatch(
 ): Promise<{ checked: number, changed: number, failed: number, statusEligible: number[], verifiedRows: Record<number, SyncedDealRow[]> }> {
   const key = 'deal-rows-sync-cursor'
   const cursor = Number((db.prepare('SELECT value FROM app_state WHERE key = ?').get(key) as { value: string } | undefined)?.value ?? 0)
-  const select = db.prepare(`SELECT id, deal_id AS dealId, request_id AS requestId, onec_order_guid AS onecGuid, client_guid AS clientGuid, company_id AS companyId, currency, status, crm_status AS crmStatus, copy_done AS copyDone
+  const select = db.prepare(`SELECT id, deal_id AS dealId, request_id AS requestId, onec_order_guid AS onecGuid, client_guid AS clientGuid, company_id AS companyId, currency, status, crm_status AS crmStatus
     FROM order_request WHERE id > ? AND deal_id IS NOT NULL AND onec_order_guid IS NOT NULL ORDER BY id LIMIT 5`)
-  type Row = { id: number, dealId: number, requestId: string, onecGuid: string, clientGuid: string, companyId: number, currency: string, status: string, crmStatus: string | null, copyDone: number }
+  type Row = { id: number, dealId: number, requestId: string, onecGuid: string, clientGuid: string, companyId: number, currency: string, status: string, crmStatus: string | null }
   let orders = select.all(cursor) as unknown as Row[]
   if (!orders.length && cursor > 0) orders = select.all(0) as unknown as Row[]
   const result: { checked: number, changed: number, failed: number, statusEligible: number[], verifiedRows: Record<number, SyncedDealRow[]> } = { checked: 0, changed: 0, failed: 0, statusEligible: [], verifiedRows: {} }
@@ -189,11 +199,7 @@ export async function syncDealRowsBatch(
         // До снятия карантина только читаем 1С и CRM: они обязаны уже совпасть.
         const fresh = await readLines(order.onecGuid, { orderId: order.id, dealId: order.dealId, clientGuid: order.clientGuid, currency: order.currency, status: order.status, ...(documentVersion ? { documentVersion } : {}) })
         if (!fresh?.length) throw new DealRowsMismatchError('Synchronization requires review')
-        const { dealRowsFromOnec } = await import('../../shared/dealRowsFromOnec')
-        const expected = dealRowsFromOnec(fresh.map(line => ({
-          guid: line.itemGuid, qty: line.qty, price: line.price, total: line.total, cancelled: line.cancelled,
-          netTotal: line.netTotal, vatAmount: line.vatAmount, vatRate: line.vatRate,
-        })), lookup)
+        const expected = prepareRows(fresh, lookup)
         const actual = await api.dealRowsForSync(order.dealId, order.requestId, order)
         const amount = await api.dealAmountForSync(order.dealId, order.requestId, order)
         const automatic = await api.dealAutoAmountForSync(order.dealId, order.requestId, order)
@@ -212,11 +218,7 @@ export async function syncDealRowsBatch(
       }
       const fresh = verifiedFresh ?? await readLines(order.onecGuid, { orderId: order.id, dealId: order.dealId, clientGuid: order.clientGuid, currency: order.currency, status: order.status, ...(documentVersion ? { documentVersion } : {}) })
       if (!fresh?.length) throw new Error('Fresh order lines unavailable')
-      const { dealRowsFromOnec } = await import('../../shared/dealRowsFromOnec')
-      const rows = dealRowsFromOnec(fresh.map(line => ({
-        guid: line.itemGuid, qty: line.qty, price: line.price, total: line.total, cancelled: line.cancelled,
-        netTotal: line.netTotal, vatAmount: line.vatAmount, vatRate: line.vatRate,
-      })), lookup)
+      const rows = prepareRows(fresh, lookup)
       const closed = await api.dealClosedForSync(order.dealId, order.requestId, order)
       if (closed === null) throw new Error('CRM deal identity not confirmed')
       if (closed) throw new Error('Closed deal requires verified robot copy handling')
