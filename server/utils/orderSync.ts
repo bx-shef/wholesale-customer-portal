@@ -276,7 +276,7 @@ export async function reportLineChanges(deps: Pick<OrderSyncDeps, 'orders' | 'b2
 }
 
 /** Комментарий и закрытие сделки по статусу из базы. Каждая сделка — отдельно; сбой повторится. */
-export async function reportToCrm(deps: Pick<OrderSyncDeps, 'orders' | 'b24'>, getStages: () => Promise<DealStage[]>, eligible?: ReadonlySet<number>): Promise<number> {
+export async function reportToCrm(deps: Pick<OrderSyncDeps, 'orders' | 'b24' | 'now'>, getStages: () => Promise<DealStage[]>, eligible?: ReadonlySet<number>): Promise<number> {
   let reported = 0
   const candidates = eligible ? [...eligible].map(id => deps.orders.byId(id)).filter((row): row is NonNullable<typeof row> => !!row && !!row.deal_id && !!row.onec_order_guid && row.crm_status !== row.status) : deps.orders.crmBehind()
   for (const row of candidates) {
@@ -310,7 +310,7 @@ export async function reportToCrm(deps: Pick<OrderSyncDeps, 'orders' | 'b24'>, g
         if (!await deps.b24.hasDealSyncComment(row.deal_id!, marker)) await deps.b24.commentDealSync(row.deal_id!, row.request_id, expected, `${text} ${marker}`)
       }
       else await deps.b24.comment(row.deal_id!, text)
-      deps.orders.crmReported(row.id, status)
+      deps.orders.crmReported(row.id, status, (deps.now?.() ?? new Date()).toISOString())
       reported++
     }
     catch (e) {

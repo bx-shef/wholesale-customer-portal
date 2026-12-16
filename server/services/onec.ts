@@ -238,7 +238,7 @@ export class OnecClient {
  * `stockIsSnapshot` — остатки приходят снимком целиком: чего нет в снимке, того на складе нет.
  * `unsupportedFlows` — потоки, которых у этого транспорта нет: их не запускают и не ждут.
  */
-export type OnecApi = Pick<OnecClient, 'clients' | 'clientByGuid' | 'catalog' | 'prices' | 'stock' | 'createOrder' | 'image' | 'deliverySchedule' | 'trips' | 'orderStatus'> & { readonly stockIsSnapshot?: boolean, readonly unsupportedFlows?: readonly string[], completeOrderLines?: (orderGuid: string, expected: { orderId: number, dealId: number, clientGuid: string, currency: string }) => Promise<NonNullable<import('../../shared/onec/schemas').OrderStatusRowT['lines']>> }
+export type OnecApi = Pick<OnecClient, 'clients' | 'clientByGuid' | 'catalog' | 'prices' | 'stock' | 'createOrder' | 'image' | 'deliverySchedule' | 'trips' | 'orderStatus'> & { readonly stockIsSnapshot?: boolean, readonly unsupportedFlows?: readonly string[], completeOrderLines?: (orderGuid: string, expected: { orderId: number, dealId: number, clientGuid: string, currency: string, status?: string }) => Promise<NonNullable<import('../../shared/onec/schemas').OrderStatusRowT['lines']>> }
 
 /** Все страницы списка подряд — для синхронизации по курсору. */
 export async function collectPages<T>(

@@ -240,7 +240,7 @@ export function createOrderStore(db: DatabaseSync) {
   const setChecked = db.prepare('UPDATE order_request SET checked_at = ? WHERE id = ?')
   const crmBehind = db.prepare(`SELECT * FROM order_request WHERE deal_id IS NOT NULL AND onec_order_guid IS NOT NULL
     AND (crm_status IS NULL OR crm_status <> status) ORDER BY updated_at LIMIT ?`)
-  const setCrm = db.prepare('UPDATE order_request SET crm_status = ? WHERE id = ?')
+  const setCrm = db.prepare("UPDATE order_request SET crm_status = ?, updated_at = CASE WHEN status IN ('cancelled', 'delivered') AND copy_done = 0 THEN ? ELSE updated_at END WHERE id = ?")
   const byId = db.prepare('SELECT * FROM order_request WHERE id = ?')
   const setStatus = db.prepare('UPDATE order_request SET status = ?, error = NULL, updated_at = ? WHERE id = ?')
   const setOnec = db.prepare(`UPDATE order_request SET onec_order_guid = ?, onec_number = ?, status = ?, delivery_from = ?,
@@ -314,7 +314,7 @@ export function createOrderStore(db: DatabaseSync) {
     crmBehind(limit = 50): OrderRowDb[] {
       return crmBehind.all(limit) as unknown as OrderRowDb[]
     },
-    crmReported(id: number, status: string) { setCrm.run(status, id) },
+    crmReported(id: number, status: string, at: string = new Date().toISOString()) { setCrm.run(status, at, id) },
     byId(id: number): OrderRowDb | undefined { return byId.get(id) as unknown as OrderRowDb | undefined },
     setStatus(id: number, status: string, now: string) { setStatus.run(status, now, id) },
     /** Заказ в 1С создан: true — записали (повтор не перезаписывает). */

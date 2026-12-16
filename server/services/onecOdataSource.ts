@@ -182,7 +182,7 @@ export class OdataOnec {
   }
 
   /** Прямое чтение перед записью в CRM, без кэшированного снимка статусов. */
-  completeOrderLines(orderGuid: string, expected: { orderId: number, dealId: number, clientGuid: string, currency: string }): Promise<NonNullable<OrderStatusRowT['lines']>> {
+  completeOrderLines(orderGuid: string, expected: { orderId: number, dealId: number, clientGuid: string, currency: string, status?: string }): Promise<NonNullable<OrderStatusRowT['lines']>> {
     return readCompleteOrderLines(this.client, orderGuid, expected)
   }
   /** Статусы заказов ЛК (§2.7): момент — по версии документа. */

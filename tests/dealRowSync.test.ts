@@ -1,8 +1,8 @@
 import { DatabaseSync } from 'node:sqlite'
 import { describe, expect, it, vi } from 'vitest'
-import { DealRowsMismatchError } from '../server/services/b24Orders'
-import { OnecCashReceiptError } from '../server/services/onec'
-import { reconcileDeal, syncDealRowsBatch, type DealSyncApi } from '../server/utils/dealRowSync'
+import { createB24Orders, DEAL_ORIGINATOR, DealRowsMismatchError } from '../server/services/b24Orders'
+import { OnecCashReceiptError, OnecDeletedOrderError } from '../server/services/onec'
+import { deliverConfirmedComment, deliverPendingDealCommentsBatch, reconcileDeal, syncDealRowsBatch, type DealSyncApi } from '../server/utils/dealRowSync'
 import { sameDealRows, type SyncedDealRow } from '../shared/dealRowsFromOnec'
 
 const desired: SyncedDealRow[] = [{ PRODUCT_ID: 0, PRODUCT_NAME: 'Товар', PRICE: 12, PRICE_EXCLUSIVE: 10, PRICE_NETTO: 10, QUANTITY: 2, MEASURE_NAME: 'шт', TAX_RATE: 20, TAX_INCLUDED: 'N', SORT: 10 }]
@@ -17,6 +17,7 @@ describe('синхронизация по свежим данным', () => {
     const api: DealSyncApi = {
       dealRowsForSync: async () => [],
       dealAmountForSync: async () => 0,
+      dealAutoAmountForSync: async () => true,
       syncDealRows: async () => { writes++; return 'changed' },
       hasDealSyncComment: async () => false,
       commentDealSync: async () => {},
@@ -44,6 +45,7 @@ describe('ошибка подтверждения суммы', () => {
     const api: DealSyncApi = {
       dealRowsForSync: async () => [],
       dealAmountForSync: async () => 0,
+      dealAutoAmountForSync: async () => true,
       syncDealRows: async () => { attempts++; throw new DealRowsMismatchError('mismatch') },
       hasDealSyncComment: async () => false,
       commentDealSync: async () => {},
@@ -74,6 +76,7 @@ describe('восстановление после неподтверждённо
     const api: DealSyncApi = {
       dealRowsForSync: async () => desired,
       dealAmountForSync: async () => amount,
+      dealAutoAmountForSync: async () => true,
       syncDealRows: async () => 'same',
       hasDealSyncComment: async () => false,
       commentDealSync: async () => {},
@@ -83,11 +86,42 @@ describe('восстановление после неподтверждённо
     try {
       const run = () => syncDealRowsBatch(db, api, read, () => ({ name: 'Товар', sku: '', unit: 'шт' }))
       expect((await run()).failed).toBe(1)
-      expect(reads).toBe(0)
+      expect(reads).toBe(1)
       amount = 24
       expect((await run()).failed).toBe(0)
-      expect(reads).toBe(1)
+      expect(reads).toBe(2)
       expect(db.prepare("SELECT value FROM app_state WHERE key='deal-rows-sync-blocked:30'").get()).toBeUndefined()
+    }
+    finally { log.mockRestore(); db.close() }
+  })
+})
+
+describe('восстановление карантина без незавершённой операции', () => {
+  it('оставляет ЛК без изменений до совпадения 1С и CRM и автоматической суммы', async () => {
+    const db = new DatabaseSync(':memory:')
+    db.exec(`CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE order_request (id INTEGER, deal_id INTEGER, request_id TEXT, onec_order_guid TEXT, client_guid TEXT, company_id INTEGER, currency TEXT, status TEXT);
+      INSERT INTO order_request VALUES (30, 68408, 'request', 'guid', 'client', 1, 'BYN', 'new')`)
+    db.prepare('INSERT INTO app_state VALUES (?, ?, ?)').run('deal-rows-sync-blocked:30', 'mismatch', 'now')
+    let automatic = false
+    let applied = 0
+    const api: DealSyncApi = {
+      dealRowsForSync: async () => desired,
+      dealAmountForSync: async () => 24,
+      dealAutoAmountForSync: async () => automatic,
+      syncDealRows: async () => 'same',
+      hasDealSyncComment: async () => false,
+      commentDealSync: async () => {},
+    }
+    const read = async () => [{ itemGuid: 'item', qty: 2, price: 10, total: 24, netTotal: 20, vatAmount: 4, vatRate: 20, cancelled: false }]
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const run = () => syncDealRowsBatch(db, api, read, () => ({ name: 'Товар', sku: '', unit: 'шт' }), () => { applied++ })
+      expect((await run()).failed).toBe(1)
+      expect(applied).toBe(0)
+      automatic = true
+      expect((await run()).failed).toBe(0)
+      expect(applied).toBe(1)
     }
     finally { log.mockRestore(); db.close() }
   })
@@ -104,17 +138,134 @@ describe('очередь синхронизации сделки', () => {
     const api: DealSyncApi = {
       dealRowsForSync: async () => current,
       dealAmountForSync: async () => current.reduce((sum, row) => sum + row.PRICE * row.QUANTITY, 0),
+      dealAutoAmountForSync: async () => true,
       syncDealRows: async (_id, _request, rows) => { if (sameDealRows(rows, current)) return 'same'; current = rows; writes++; return 'changed' },
       hasDealSyncComment: async (_id, marker) => comments.some(text => text.includes(marker)),
       commentDealSync: async (_id, _request, _expected, text) => { comments.push(text); if (lost) { lost = false; throw new Error('lost') } },
     }
     const order = { id: 30, dealId: 68408, requestId: 'request', companyId: 1, currency: 'BYN' }
-    await expect(reconcileDeal(db, api, order, desired)).rejects.toThrow('lost')
+    expect(await reconcileDeal(db, api, order, desired)).toBe('changed')
+    await deliverConfirmedComment(db, api, order)
     expect(await reconcileDeal(db, api, order, desired)).toBe('same')
     expect(comments).toHaveLength(1)
     // Повтор подтверждает сохранённые строки без новой записи.
     expect(writes).toBe(1)
     db.close()
+  })
+})
+
+describe('очередь при недоступной ленте', () => {
+  it('сохраняет два изменения и доставляет оба без повторной записи товаров', async () => {
+    const db = new DatabaseSync(':memory:')
+    db.exec('CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)')
+    let current: SyncedDealRow[] = []
+    let available = false
+    let writes = 0
+    const comments: string[] = []
+    const api: DealSyncApi = {
+      dealRowsForSync: async () => current,
+      dealAmountForSync: async () => current.reduce((sum, row) => sum + row.PRICE * row.QUANTITY, 0),
+      dealAutoAmountForSync: async () => true,
+      syncDealRows: async (_id, _request, rows) => { if (sameDealRows(rows, current)) return 'same'; current = rows; writes++; return 'changed' },
+      hasDealSyncComment: async (_id, marker) => comments.some(text => text.includes(marker)),
+      commentDealSync: async (_id, _request, _expected, text) => { if (!available) throw new Error('offline'); comments.push(text) },
+    }
+    const order = { id: 30, dealId: 68408, requestId: 'request', companyId: 1, currency: 'BYN' }
+    expect(await reconcileDeal(db, api, order, desired)).toBe('changed')
+    const next = [{ ...desired[0]!, QUANTITY: 3 }]
+    expect(await reconcileDeal(db, api, order, next)).toBe('changed')
+    expect(db.prepare("SELECT count(*) AS n FROM app_state WHERE key LIKE 'deal-rows-comment:30:%'").get()).toMatchObject({ n: 2 })
+    available = true
+    await deliverConfirmedComment(db, api, order)
+    expect(comments).toHaveLength(2)
+    expect(comments[0]).toContain('добавлен')
+    expect(comments[1]).toContain('количество 2 → 3')
+    expect(comments[0]!.match(/синхронизация ЛК [a-f0-9-]+/)?.[0]).not.toBe(comments[1]!.match(/синхронизация ЛК [a-f0-9-]+/)?.[0])
+    await deliverConfirmedComment(db, api, order)
+    expect(comments).toHaveLength(2)
+    expect(writes).toBe(2)
+    expect(db.prepare("SELECT count(*) AS n FROM app_state WHERE key LIKE 'deal-rows-comment:30:%'").get()).toMatchObject({ n: 0 })
+    db.close()
+  })
+})
+
+describe('потерянный ответ на запись в реальную обвязку CRM', () => {
+  it('перечитывает строки и не дублирует запись и комментарий', async () => {
+    const db = new DatabaseSync(':memory:')
+    db.exec('CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)')
+    let stored: SyncedDealRow[] = [{ ...desired[0]!, QUANTITY: 1 }]
+    let writes = 0
+    let lost = true
+    const comments: string[] = []
+    const api = createB24Orders(async (method, params) => {
+      if (method === 'crm.item.get') return { item: { originatorId: DEAL_ORIGINATOR, originId: 'request', companyId: 1, currencyId: 'BYN', isManualOpportunity: 'N', opportunity: stored.reduce((sum, row) => sum + row.PRICE * row.QUANTITY, 0) } }
+      if (method === 'crm.deal.productrows.get') return stored
+      if (method === 'crm.deal.productrows.set') { stored = params.rows as SyncedDealRow[]; writes++; if (lost) { lost = false; throw new Error('lost') }; return true }
+      if (method === 'crm.timeline.comment.list') return comments.map(COMMENT => ({ COMMENT }))
+      if (method === 'crm.timeline.comment.add') { comments.push(String((params.fields as { COMMENT: string }).COMMENT)); return 1 }
+      throw new Error(method)
+    })
+    const order = { id: 30, dealId: 68408, requestId: 'request', companyId: 1, currency: 'BYN' }
+    await expect(reconcileDeal(db, api, order, desired)).rejects.toThrow('lost')
+    expect(await reconcileDeal(db, api, order, desired)).toBe('same')
+    expect(writes).toBe(1)
+    expect(comments).toHaveLength(1)
+    db.close()
+  })
+})
+
+describe('недоступен список комментариев', () => {
+  it('сохраняет заметку и не повторяет запись товаров', async () => {
+    const db = new DatabaseSync(':memory:')
+    db.exec('CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)')
+    let current: SyncedDealRow[] = []
+    let listAvailable = false
+    let writes = 0
+    const comments: string[] = []
+    const api: DealSyncApi = {
+      dealRowsForSync: async () => current,
+      dealAmountForSync: async () => current.reduce((sum, row) => sum + row.PRICE * row.QUANTITY, 0),
+      dealAutoAmountForSync: async () => true,
+      syncDealRows: async (_id, _request, rows) => { if (sameDealRows(rows, current)) return 'same'; current = rows; writes++; return 'changed' },
+      hasDealSyncComment: async (_id, marker) => { if (!listAvailable) throw new Error('offline'); return comments.some(text => text.includes(marker)) },
+      commentDealSync: async (_id, _request, _expected, text) => { comments.push(text) },
+    }
+    const order = { id: 30, dealId: 68408, requestId: 'request', companyId: 1, currency: 'BYN' }
+    expect(await reconcileDeal(db, api, order, desired)).toBe('changed')
+    expect(comments).toHaveLength(0)
+    listAvailable = true
+    await deliverConfirmedComment(db, api, order)
+    await deliverConfirmedComment(db, api, order)
+    expect(comments).toHaveLength(1)
+    expect(writes).toBe(1)
+    db.close()
+  })
+})
+
+describe('очередь с постоянно ошибочными заметками', () => {
+  it('не задерживает пятьдесят первая заметка при ошибке первых пятидесяти', async () => {
+    const db = new DatabaseSync(':memory:')
+    db.exec('CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)')
+    const add = db.prepare('INSERT INTO app_state VALUES (?, ?, ?)')
+    for (let n = 0; n < 51; n++) add.run(`deal-rows-comment:30:${n}`, JSON.stringify({ marker: `marker${n}`, text: `text${n}`, rows: desired, confirmed: true }), 'now')
+    const sent: string[] = []
+    const api: DealSyncApi = {
+      dealRowsForSync: async () => desired,
+      dealAmountForSync: async () => 24,
+      dealAutoAmountForSync: async () => true,
+      syncDealRows: async () => 'same',
+      hasDealSyncComment: async () => false,
+      commentDealSync: async (_id, _request, _expected, text) => { if (text !== 'text50') throw new Error('bad'); sent.push(text) },
+    }
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const order = { id: 30, dealId: 68408, requestId: 'request', companyId: 1, currency: 'BYN' }
+      await deliverConfirmedComment(db, api, order)
+      expect(sent).toEqual([])
+      await deliverConfirmedComment(db, api, order)
+      expect(sent).toEqual(['text50'])
+    }
+    finally { warn.mockRestore(); db.close() }
   })
 })
 
@@ -126,6 +277,7 @@ describe('расхождение только суммы сделки', () => {
     const api: DealSyncApi = {
       dealRowsForSync: async () => desired,
       dealAmountForSync: async () => 10,
+      dealAutoAmountForSync: async () => true,
       syncDealRows: async () => 'changed',
       hasDealSyncComment: async () => false,
       commentDealSync: async (_id, _request, _expected, text) => { comments.push(text) },
@@ -147,6 +299,7 @@ describe('новые данные 1С после потерянного отве
     const api: DealSyncApi = {
       dealRowsForSync: async () => current,
       dealAmountForSync: async () => 0,
+      dealAutoAmountForSync: async () => true,
       syncDealRows: async (_id, _request, next) => { writes.push(next); current = next; return 'changed' },
       hasDealSyncComment: async () => false,
       commentDealSync: async () => {},
@@ -170,6 +323,7 @@ describe('доставка подтверждённого комментария
     const api: DealSyncApi = {
       dealRowsForSync: async () => desired,
       dealAmountForSync: async () => 24,
+      dealAutoAmountForSync: async () => true,
       syncDealRows: async () => { writes++; return 'changed' },
       hasDealSyncComment: async () => false,
       commentDealSync: async (_id, _request, _expected, text) => { comments.push(text) },
@@ -199,6 +353,7 @@ describe('подтверждённая кассовая выдача', () => {
     const api: DealSyncApi = {
       dealRowsForSync: async () => own ? [] : null,
       dealAmountForSync: async () => 0,
+      dealAutoAmountForSync: async () => true,
       syncDealRows: async () => { writes++; return 'changed' },
       hasDealSyncComment: async () => false,
       commentDealSync: async () => {},
@@ -214,6 +369,61 @@ describe('подтверждённая кассовая выдача', () => {
       own = false
       expect((await run()).statusEligible).toEqual([])
       expect(stored).toBe(2)
+      expect(writes).toBe(0)
+    }
+    finally { log.mockRestore(); db.close() }
+  })
+})
+
+describe('самостоятельный проход очереди комментариев', () => {
+  it('доставляет заметку без обращения к 1С и не повторяет её', async () => {
+    const db = new DatabaseSync(':memory:')
+    db.exec(`CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE order_request (id INTEGER, deal_id INTEGER, request_id TEXT, company_id INTEGER, currency TEXT);
+      INSERT INTO order_request VALUES (30, 68408, 'request', 1, 'BYN')`)
+    db.prepare('INSERT INTO app_state VALUES (?, ?, ?)').run('deal-rows-sync:30', JSON.stringify({ marker: 'marker', text: 'тест marker', rows: desired, confirmed: true }), 'now')
+    const comments: string[] = []
+    const api: DealSyncApi = {
+      dealRowsForSync: async () => desired,
+      dealAmountForSync: async () => 24,
+      dealAutoAmountForSync: async () => true,
+      syncDealRows: async () => { throw new Error('товары не должны записываться') },
+      hasDealSyncComment: async (_id, marker) => comments.some(text => text.includes(marker)),
+      commentDealSync: async (_id, _request, _expected, text) => { comments.push(text) },
+    }
+    await deliverPendingDealCommentsBatch(db, api)
+    await deliverPendingDealCommentsBatch(db, api)
+    expect(comments).toEqual(['тест marker'])
+    db.close()
+  })
+})
+
+describe('карантин при кассе или удалении', () => {
+  it('не меняет кабинет и не допускает стадию до снятия карантина', async () => {
+    const db = new DatabaseSync(':memory:')
+    db.exec(`CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE order_request (id INTEGER, deal_id INTEGER, request_id TEXT, onec_order_guid TEXT, client_guid TEXT, company_id INTEGER, currency TEXT, status TEXT);
+      INSERT INTO order_request VALUES (30, 68408, 'request', 'guid', 'client', 1, 'BYN', 'delivered')`)
+    db.prepare('INSERT INTO app_state VALUES (?, ?, ?)').run('deal-rows-sync-blocked:30', 'mismatch', 'now')
+    let applied = 0
+    let writes = 0
+    const api: DealSyncApi = {
+      dealRowsForSync: async () => desired,
+      dealAmountForSync: async () => 24,
+      dealAutoAmountForSync: async () => true,
+      syncDealRows: async () => { writes++; return 'changed' },
+      hasDealSyncComment: async () => false,
+      commentDealSync: async () => {},
+    }
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const cash = new OnecCashReceiptError([{ itemGuid: 'item', qty: 1, price: 10, total: 12, cancelled: false, soldByCashReceipt: true }])
+      for (const error of [cash, new OnecDeletedOrderError()]) {
+        const result = await syncDealRowsBatch(db, api, async () => { throw error }, () => undefined, () => { applied++ })
+        expect(result.statusEligible).toEqual([])
+        expect(result.failed).toBe(1)
+      }
+      expect(applied).toBe(0)
       expect(writes).toBe(0)
     }
     finally { log.mockRestore(); db.close() }

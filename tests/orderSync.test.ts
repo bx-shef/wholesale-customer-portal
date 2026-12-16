@@ -47,6 +47,9 @@ describe('синхронизация заявок', () => {
         moveDeal: vi.fn(async () => {}),
         comment: vi.fn(async () => {}),
         dealRowsForSync: vi.fn(async () => []),
+        dealAmountForSync: vi.fn(async () => 0),
+        dealAutoAmountForSync: vi.fn(async () => true),
+        syncDealRows: vi.fn(async () => 'changed' as const),
         commentDealSync: vi.fn(async () => {}),
         hasDealSyncComment: vi.fn(async () => false),
         setPaymentDue: vi.fn(async (): Promise<'written' | 'skip' | 'nofield'> => 'written'),
@@ -289,6 +292,37 @@ describe('синхронизация заявок', () => {
       applyOnecStatuses([status('new', { lines: [{ ...line, total: 13 }] })], deps)
       expect(deps.orders.byId(id)!.onec_total).toBe(13)
     })
+    it('сохраняет проверенный резерв между статусным обменом и следующим циклом товаров', async () => {
+      const id = await confirmed()
+      let cycle = 0
+      const line = { itemGuid: g(1), qty: 2, price: 5, total: 12, netTotal: 10, vatAmount: 2, vatRate: 20, cancelled: false, lineNumber: '1', reservedQty: 1 }
+      vi.stubGlobal('onecUnsupportedFlows', () => [])
+      vi.stubGlobal('useOrderStore', () => deps.orders)
+      vi.stubGlobal('useClientStore', () => deps.clients)
+      vi.stubGlobal('useB24Orders', () => deps.b24)
+      vi.stubGlobal('useDb', () => db)
+      vi.stubGlobal('useCatalog', () => ({ item: () => ({ name: 'Товар', sku: '', unit: 'шт' }) }))
+      vi.stubGlobal('useOnec', () => ({
+        orderStatus: async () => ({ items: cycle === 0 || cycle === 2 ? [status('new', {
+          externalId: String(id), clientGuid: g(100), reserveReadComplete: true,
+          changedAt: new Date(NOW.getTime() + cycle * 1000).toISOString(),
+          lines: cycle === 0 ? [line] : [{ ...line, reservedQty: undefined }],
+        })] : [], nextPage: null }),
+        completeOrderLines: async () => { if ([0, 2].includes(cycle++)) throw new Error('offline'); const { reservedQty: _reserved, ...fresh } = line; return [fresh] },
+      }))
+      const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+      try {
+        await runOrderSync()
+        expect(deps.orders.byId(id)!.onec_lines).toBeNull()
+        await runOrderSync()
+        expect(JSON.parse(deps.orders.byId(id)!.onec_lines!)).toMatchObject([{ reservedQty: 1 }])
+        await runOrderSync()
+        await runOrderSync()
+        expect(JSON.parse(deps.orders.byId(id)!.onec_lines!)[0]).not.toHaveProperty('reservedQty')
+      }
+      finally { log.mockRestore(); vi.unstubAllGlobals() }
+    })
+
     it('только вперёд: старый статус не откатывает, закрытые не воскресают', async () => {
       const id = await confirmed()
       applyOnecStatuses([status('shipped')], deps)
@@ -508,6 +542,18 @@ describe('синхронизация заявок', () => {
       deps.b24.clearRobotCopy.mockClear()
       await clearRobotCopies(deps, new Date(closed + 62 * 60_000))
       expect(deps.b24.clearRobotCopy).not.toHaveBeenCalled()
+    })
+
+    it('даёт роботу окно очистки после задержанного закрытия сделки', async () => {
+      const id = await confirmed()
+      applyOnecStatuses([status('delivered')], deps)
+      const originalClose = Date.parse(deps.orders.byId(id)!.updated_at)
+      deps.now = () => new Date(originalClose + 26 * 60 * 60_000)
+      await reportToCrm(deps, async () => stages)
+      expect(deps.orders.byId(id)!.updated_at).toBe(deps.now().toISOString())
+      deps.b24.clearRobotCopy.mockResolvedValueOnce('cleared')
+      expect(await clearRobotCopies(deps, new Date(deps.now().getTime() + 60_000))).toBe(1)
+      expect(deps.orders.byId(id)!.copy_done).toBe(1)
     })
 
     it('копия найдена и очищена — заявка отмечена сразу; сбой CRM — повтор', async () => {

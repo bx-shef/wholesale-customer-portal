@@ -16,6 +16,11 @@ vi.mock('../server/utils/orderSync', () => ({
   syncOrders: mocks.syncOrders,
 }))
 
+vi.mock('../server/utils/dealRowSync', () => ({
+  deliverPendingDealCommentsBatch: vi.fn(async () => {}),
+  syncDealRowsBatch: vi.fn(async () => ({ checked: 0, changed: 0, failed: 0, statusEligible: [] })),
+}))
+
 vi.mock('../server/utils/onecSync', () => ({
   runFlow: mocks.runFlow,
   sqliteSyncStore: vi.fn(() => ({})),

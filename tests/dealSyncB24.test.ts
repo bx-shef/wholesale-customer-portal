@@ -76,4 +76,45 @@ describe('сохранение товарных строк сделки', () => 
     expect(updates).toBe(1)
   })
 
+
+  it('ищет маркер в длинной ленте и останавливает зациклившуюся пагинацию', async () => {
+    let stuck = false
+    let pages = 0
+    const api = createB24Orders(async (method, params) => {
+      if (method !== 'crm.timeline.comment.list') throw new Error(method)
+      pages++
+      const start = Number(params.start ?? 0)
+      if (!stuck && start >= 10000) return []
+      const first = stuck ? 30000 : 30000 - start
+      return Array.from({ length: 50 }, (_, i) => ({ ID: first - i, COMMENT: '' }))
+    })
+    expect(await api.hasDealSyncComment(11, 'несуществующий маркер')).toBe(false)
+    expect(pages).toBe(201)
+    stuck = true
+    await expect(api.hasDealSyncComment(11, 'несуществующий маркер')).rejects.toThrow('pagination did not progress')
+  })
+
+
+  it('не меняет строки при пропаже суммы перед записью и не подтверждает пустой ответ после неё', async () => {
+    let reads = 0
+    let writes = 0
+    let afterWrite = false
+    let stored: SyncedDealRow[] = []
+    const api = createB24Orders(async (method, params) => {
+      if (method === 'crm.item.get') {
+        reads++
+        return { item: { originatorId: DEAL_ORIGINATOR, originId: 'req', companyId: 1, currencyId: 'BYN', isManualOpportunity: 'N', opportunity: reads === 2 || afterWrite ? null : 0 } }
+      }
+      if (method === 'crm.deal.productrows.get') return stored
+      if (method === 'crm.deal.productrows.set') { stored = params.rows as SyncedDealRow[]; writes++; afterWrite = true; return true }
+      throw new Error(method)
+    })
+    const expected = { companyId: 1, currency: 'BYN' }
+    await expect(api.syncDealRows(11, 'req', rows, expected)).rejects.toThrow('amount is unavailable before write')
+    expect(writes).toBe(0)
+    reads = 2
+    await expect(api.syncDealRows(11, 'req', rows, expected)).rejects.toThrow('did not confirm')
+    expect(writes).toBe(1)
+  })
+
 })

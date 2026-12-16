@@ -435,10 +435,12 @@ export async function readOrderStatuses(client: ODataClient, now: Date): Promise
   catch (e) {
     console.warn(`[orders:odata] order lines unavailable, composition unchanged: ${(e as Error).name}`)
   }
+  const reserveReadComplete = new Set<string>()
   if (lines) {
     const reserveKeys = live.filter(d => !cancelled.has(keyOf(d)) && orderStatusOf(d, states?.get(keyOf(d)), { trip: shipping.trips.get(keyOf(d)) }) === 'new').map(keyOf)
     try {
       await applyOrderReserves(client, lines, reserveKeys)
+      reserveKeys.forEach(key => reserveReadComplete.add(key))
     }
     catch (e) {
       console.warn(`[orders:odata] order reserves unavailable: ${(e as Error).name}`)
@@ -491,13 +493,14 @@ export async function readOrderStatuses(client: ODataClient, now: Date): Promise
     }
     else if (shipped.has(k)) row.paymentDueUncertain = true
     const own = lines?.get(k)
+    if (reserveReadComplete.has(k)) row.reserveReadComplete = true
     if (own?.length) row.lines = orderLinesOf(cashReceipts.has(k) ? own.map(item => soldByReceipt(item) ? { ...item, Отменено: false, soldByCashReceipt: true } : item) : own)
     const linesKey = row.lines ? createHash('sha1').update(row.lines.map(l => `${l.itemGuid}:${l.qty}:${l.price}:${l.total}:${l.cancelled ? 1 : 0}:${l.lineNumber ?? ''}:${l.netTotal ?? ''}:${l.vatAmount ?? ''}:${l.vatRate ?? ''}:${l.reservedQty ?? ''}:${l.soldByCashReceipt ? 1 : 0}`).join('|')).digest('hex').slice(0, 12) : ''
     // Без DataVersion — пустая версия: такой заказ считается изменённым на каждом прогоне.
     // Подтверждение доставки и задание (статус, дата) — в версии через статус и дату отгрузки:
     // меняются по другим документам, а не по заказу.
     // Дата платежа — тоже в версии: её пишет проведение реализации, а не правка заказа.
-    return [{ row, version: d.DataVersion ? `${d.DataVersion}|${row.status}|${row.shipmentDate ?? ''}|${row.deliveryConfirmed ? 1 : 0}${linesKey ? `|${linesKey}` : ''}${row.paymentDue ? `|${row.paymentDue}` : ''}${row.paymentDueUncertain ? '|due-uncertain' : ''}` : '' }]
+    return [{ row, version: d.DataVersion ? `${d.DataVersion}|${row.status}|${row.shipmentDate ?? ''}|${row.deliveryConfirmed ? 1 : 0}${linesKey ? `|${linesKey}` : ''}${row.reserveReadComplete ? '|reserve-complete' : ''}${row.paymentDue ? `|${row.paymentDue}` : ''}${row.paymentDueUncertain ? '|due-uncertain' : ''}` : '' }]
   })
 }
 
@@ -783,7 +786,7 @@ export async function readOrderLines(client: ODataClient, orders: string[]): Pro
  * Свежий полный состав конкретного заказа для синхронизации сделки.
  * Нельзя преобразовывать повреждённую строку в нулевую или молча пропускать её.
  */
-export async function readCompleteOrderLines(client: ODataClient, orderGuid: string, expected: { orderId: number, dealId: number, clientGuid: string, currency: string }): Promise<NonNullable<OrderStatusRowT['lines']>> {
+export async function readCompleteOrderLines(client: ODataClient, orderGuid: string, expected: { orderId: number, dealId: number, clientGuid: string, currency: string, status?: string }): Promise<NonNullable<OrderStatusRowT['lines']>> {
   const order = assertGuid(orderGuid).toLowerCase()
   const readDoc = () => client.getPath<{ Ref_Key: string, DeletionMark?: boolean, СуммаДокумента?: number, DataVersion?: string, Комментарий?: string, Posted?: boolean, Статус?: string, НомерПоДаннымКлиента?: string, Партнер_Key?: string, Валюта_Key?: string, Товары?: OrderLineRow[] }>(
     `${encodeURIComponent('Document_ЗаказКлиента')}(guid'${order}')`, 'Document_ЗаказКлиента',
@@ -794,6 +797,7 @@ export async function readCompleteOrderLines(client: ODataClient, orderGuid: str
     throw new OnecError('contract', '1C order does not match request or client')
   }
   if (!doc.DataVersion) throw new OnecError('contract', '1C document version unavailable')
+  if (!doc.DeletionMark && expected.status && !['new', 'sent', 'cancelled'].includes(expected.status) && doc.Posted !== true) throw new OnecError('contract', '1C order is no longer posted')
   const currencyKey = ref(doc.Валюта_Key)
   if (!currencyKey) throw new OnecError('contract', '1C currency unavailable')
   const currency = await client.getPath<{ Ref_Key: string, Code?: string, Description?: string }>(`${encodeURIComponent('Catalog_Валюты')}(guid'${assertGuid(currencyKey)}')`, 'Catalog_Валюты')
@@ -845,7 +849,17 @@ export async function readCompleteOrderLines(client: ODataClient, orderGuid: str
   }
   const activeTotal = rows.filter(row => !row.Отменено).reduce((sum, row) => sum + Math.round(row.СуммаСНДС! * 100), 0)
   if (activeTotal !== Math.round(total * 100)) throw new OnecError('contract', '1C order rows do not match document total')
-  if (rows.every(row => row.Отменено) && (doc.Posted !== true || (doc.Статус ?? '').trim() !== 'Закрыт')) throw new OnecError('contract', '1C cancelled order status is not confirmed')
+  if (rows.every(row => row.Отменено)) {
+    if (doc.Posted !== true) throw new OnecError('contract', '1C cancelled order status is not confirmed')
+    if ((doc.Статус ?? '').trim() !== 'Закрыт') {
+      const state = (await readOrderStates(client, [order])).get(order)
+      const repeat = (await readOrderStates(client, [order])).get(order)
+      const latest = await readDoc()
+      if (state !== 'Закрыт' || repeat !== 'Закрыт' || latest.DataVersion !== doc.DataVersion || latest.DeletionMark !== false) {
+        throw new OnecError('contract', '1C cancelled order status is not confirmed')
+      }
+    }
+  }
   if (rows.some(row => row.Отменено && ref(row.ПричинаОтмены_Key) === '28da17d6-90fb-11ea-9528-00155d008d00')) {
     const completeCashSale = doc.Posted === true && (doc.Статус ?? '').trim() === 'Закрыт'
       && /(?:^|\s)#касса(?=\s|$)/iu.test(doc.Комментарий ?? '') && rows.every(row => row.Отменено === true)

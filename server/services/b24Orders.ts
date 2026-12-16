@@ -354,7 +354,10 @@ export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
         if (!deal || deal.originatorId !== DEAL_ORIGINATOR || (extras.expectedOriginId !== undefined && deal.originId !== extras.expectedOriginId)
           || (extras.expectedCompanyId !== undefined && Number(deal.companyId) !== extras.expectedCompanyId)
           || (extras.expectedCurrency !== undefined && deal.currencyId !== extras.expectedCurrency)
-          || (extras.expectedStageId !== undefined && deal.stageId !== extras.expectedStageId)) throw new Error('CRM deal identity or stage changed before update')
+          || (extras.expectedStageId !== undefined && deal.stageId !== extras.expectedStageId)) {
+          if (extras.expectedCompanyId !== undefined || extras.expectedStageId !== undefined) throw new Error('CRM deal identity or stage changed before update')
+          return
+        }
       }
       await call('crm.item.update', { entityTypeId: 2, id: dealId, fields: { stageId, ...fields } })
     },
@@ -454,17 +457,26 @@ export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
       return amount
     },
 
+    async dealAutoAmountForSync(dealId: number, requestId: string, expected: { companyId: number, currency: string }): Promise<boolean> {
+      const deal = await getDeal(dealId)
+      return !!deal && deal.originatorId === DEAL_ORIGINATOR && deal.originId === requestId && Number(deal.companyId) === expected.companyId
+        && deal.currencyId === expected.currency && deal.isManualOpportunity === 'N'
+    },
+
     /** Повтор после потери ответа на комментарий: ищем идентификатор операции в ленте. */
     async hasDealSyncComment(dealId: number, marker: string): Promise<boolean> {
-      for (let start = 0; start < 10000; start += 50) {
+      let previousLastId = Number.POSITIVE_INFINITY
+      for (let start = 0; ; start += 50) {
         const rows = await call('crm.timeline.comment.list', {
           filter: { ENTITY_ID: dealId, ENTITY_TYPE: 'deal' }, select: ['ID', 'COMMENT'], order: { ID: 'DESC' }, start,
-        }) as Array<{ COMMENT?: string }>
+        }) as Array<{ ID?: number | string, COMMENT?: string }>
         if (!Array.isArray(rows)) throw new Error('CRM comments response invalid')
         if (rows.some(row => row.COMMENT?.includes(marker))) return true
         if (rows.length < 50) return false
+        const lastId = Number(rows[rows.length - 1]?.ID)
+        if (!Number.isSafeInteger(lastId) || lastId <= 0 || lastId >= previousLastId) throw new Error('CRM comments pagination did not progress')
+        previousLastId = lastId
       }
-      throw new Error('CRM comments pagination limit exceeded')
     },
     /** Заменить товары только в сделке этой заявки и подтвердить результат чтением. */
     async syncDealRows(dealId: number, requestId: string, rows: SyncedDealRow[], expected: { companyId: number, currency: string }): Promise<'changed' | 'same' | 'skip'> {
@@ -483,17 +495,21 @@ export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
       if (sameDealRows(rows, before) && Math.round(Number(deal.opportunity) * 100) === totalCents) return 'same'
       const beforeWrite = await getDeal(dealId)
       if (!beforeWrite || beforeWrite.originatorId !== DEAL_ORIGINATOR || beforeWrite.originId !== requestId || Number(beforeWrite.companyId) !== expected.companyId || beforeWrite.currencyId !== expected.currency || beforeWrite.isManualOpportunity !== 'N') return 'skip'
+      if (beforeWrite.opportunity === null || beforeWrite.opportunity === undefined || String(beforeWrite.opportunity).trim() === '' || !Number.isFinite(Number(beforeWrite.opportunity))) throw new DealRowsMismatchError('CRM amount is unavailable before write')
       if (rows.length || !sameDealRows(rows, before)) await call('crm.deal.productrows.set', { id: dealId, rows })
       if (!rows.length) {
         const emptyDeal = await getDeal(dealId)
         if (!emptyDeal || emptyDeal.originatorId !== DEAL_ORIGINATOR || emptyDeal.originId !== requestId || Number(emptyDeal.companyId) !== expected.companyId || emptyDeal.currencyId !== expected.currency || emptyDeal.isManualOpportunity !== 'N') {
           throw new DealRowsMismatchError('CRM deal identity changed after clearing rows')
         }
+        if (emptyDeal.opportunity === null || emptyDeal.opportunity === undefined || String(emptyDeal.opportunity).trim() === '' || !Number.isFinite(Number(emptyDeal.opportunity))) throw new DealRowsMismatchError('CRM amount is unavailable after clearing rows')
         if (Math.round(Number(emptyDeal.opportunity) * 100) !== 0) await call('crm.item.update', { entityTypeId: 2, id: dealId, fields: { opportunity: 0, isManualOpportunity: 'N' } })
       }
       const after = await readRows()
       const confirmed = await getDeal(dealId)
       if (!confirmed || confirmed.originatorId !== DEAL_ORIGINATOR || confirmed.originId !== requestId || Number(confirmed.companyId) !== expected.companyId || confirmed.currencyId !== expected.currency
+        || confirmed.isManualOpportunity !== 'N' || confirmed.opportunity === null || confirmed.opportunity === undefined
+        || String(confirmed.opportunity).trim() === '' || !Number.isFinite(Number(confirmed.opportunity))
         || !sameDealRows(rows, after) || Math.round(Number(confirmed.opportunity) * 100) !== totalCents) {
         throw new DealRowsMismatchError('CRM did not confirm synchronized rows and amount')
       }

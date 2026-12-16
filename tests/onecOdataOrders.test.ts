@@ -541,8 +541,18 @@ describe('резерв в статусе заказа 1С', () => {
     const partial = await read(196)
     expect(OrderStatusRow.parse(partial.row).lines?.[0]).toMatchObject({ qty: 346, reservedQty: 196 })
     const released = await read(0)
+    expect(released.row.reserveReadComplete).toBe(true)
     expect(released.row.lines?.[0]).not.toHaveProperty('reservedQty')
     expect(released.version).not.toBe(partial.version)
+    const offline = onec({ existing, extra: { Document_ЗаказКлиента_Товары: goods }, fail: ['InformationRegister_РаспределениеЗапасов'] })
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const [unavailable] = await readOrderStatuses(offline.client, opts.now)
+      expect(unavailable!.row.reserveReadComplete).toBeUndefined()
+      expect(unavailable!.row.lines?.[0]).not.toHaveProperty('reservedQty')
+      expect(unavailable!.version).not.toBe(released.version)
+    }
+    finally { warn.mockRestore() }
   })
 })
 
@@ -581,17 +591,26 @@ describe('закрытие заказа через чек ККМ', () => {
 describe('полный состав 1С перед обновлением сделки', () => {
   const order = G(71)
   const good = { Ref_Key: order, LineNumber: '1', Номенклатура_Key: G(10), Количество: 96, Цена: 7.53, Сумма: 665.28, СуммаНДС: 133.06, СуммаСНДС: 798.34, СтавкаНДС_Key: G(90), Отменено: false }
-  const source = (goods: object[], doc: object = { Ref_Key: order, DeletionMark: false, СуммаДокумента: 798.34, DataVersion: 'v1' }) => onec({
-    existing: [doc], extra: { Document_ЗаказКлиента_Товары: goods, Catalog_СтавкиНДС: [{ Ref_Key: G(90), Ставка: 20 }] },
+  const source = (goods: object[], doc: object = { Ref_Key: order, DeletionMark: false, СуммаДокумента: 798.34, DataVersion: 'v1' }, extra: Record<string, unknown[]> = {}) => onec({
+    existing: [doc], extra: { Document_ЗаказКлиента_Товары: goods, Catalog_СтавкиНДС: [{ Ref_Key: G(90), Ставка: 20 }], ...extra },
   }).client
 
   it('возвращает полный состав с точной суммой и НДС', async () => {
     expect(await readCompleteOrderLines(source([good]), order, { orderId: 71, dealId: 68408, clientGuid: PARTNER, currency: 'BYN' })).toMatchObject([{ qty: 96, total: 798.34, vatRate: 20 }])
   })
 
+  it('подтверждает полную отмену по актуальному состоянию регистра', async () => {
+    const cancelled = { ...good, Отменено: true, ПричинаОтмены_Key: G(91) }
+    const doc = { Ref_Key: order, DeletionMark: false, СуммаДокумента: 0, DataVersion: 'v1', Posted: true, Статус: 'КОбеспечению' }
+    await expect(readCompleteOrderLines(source([cancelled], doc), order, { orderId: 71, dealId: 68408, clientGuid: PARTNER, currency: 'BYN' })).rejects.toThrow('status is not confirmed')
+    const extra = { InformationRegister_СостоянияЗаказовКлиентов: [{ Заказ: order, Состояние: 'Закрыт' }] }
+    expect(await readCompleteOrderLines(source([cancelled], doc, extra), order, { orderId: 71, dealId: 68408, clientGuid: PARTNER, currency: 'BYN' })).toMatchObject([{ cancelled: true }])
+  })
+
   it('отклоняет повреждённую строку, отсутствующий налог и удалённый документ', async () => {
     await expect(readCompleteOrderLines(source([{ ...good, Номенклатура_Key: null }]), order, { orderId: 71, dealId: 68408, clientGuid: PARTNER, currency: 'BYN' })).rejects.toThrow('incomplete')
     await expect(readCompleteOrderLines(source([good]), order, { orderId: 72, dealId: 68408, clientGuid: PARTNER, currency: 'BYN' })).rejects.toThrow('request or client')
+    await expect(readCompleteOrderLines(source([good]), order, { orderId: 71, dealId: 68408, clientGuid: PARTNER, currency: 'BYN', status: 'delivered' })).rejects.toThrow('no longer posted')
     await expect(readCompleteOrderLines(source([good]), order, { orderId: 71, dealId: 68408, clientGuid: G(99), currency: 'BYN' })).rejects.toThrow('request or client')
     await expect(readCompleteOrderLines(source([{ ...good, Количество: 0 }]), order, { orderId: 71, dealId: 68408, clientGuid: PARTNER, currency: 'BYN' })).rejects.toThrow('incomplete')
     await expect(readCompleteOrderLines(source([{ ...good, СтавкаНДС_Key: null }]), order, { orderId: 71, dealId: 68408, clientGuid: PARTNER, currency: 'BYN' })).rejects.toThrow('incomplete')

@@ -2,7 +2,7 @@
 import type { OrderRequestT, OrderStatusRowT } from '../../shared/onec/schemas'
 import { applyOnecLines, applyOnecStatuses, reportPaymentDue, reportToCrm, syncOrders } from './orderSync'
 import { runFlow, sqliteSyncStore } from './onecSync'
-import { syncDealRowsBatch } from './dealRowSync'
+import { deliverPendingDealCommentsBatch, syncDealRowsBatch } from './dealRowSync'
 
 let running: Promise<unknown> | undefined
 
@@ -19,6 +19,7 @@ export function runOrderSync() {
       schedules: () => cachedSchedules(),
       companyTitle: async (id: number) => (await useAccessDirectory().getCompany(id))?.title ?? null,
     }
+    await deliverPendingDealCommentsBatch(useDb(), deps.b24)
     const summary = await syncOrders(deps, { deferPaymentDue: onecOrders, deferCrmStatus: onecOrders })
     if (!onecOrders) return { ...summary, statuses: 0, statusRun: 'skipped' as const }
     // Статусы 1С → база (курсор зависит только от записи в базу), затем сразу — в сделки.
@@ -30,11 +31,11 @@ export function runOrderSync() {
       key: r => r.orderGuid.toLowerCase(),
       load: p => onec.orderStatus(p),
       consume: async (rows) => {
-        for (const row of rows) {
+        for (const row of onec.completeOrderLines ? rows : []) {
           const order = deps.orders.findForStatus(row.orderGuid)
           if (!order || !row.clientGuid || row.clientGuid.toLowerCase() !== order.client_guid.toLowerCase()
             || ![String(order.id), String(order.deal_id)].includes(row.externalId)
-            || !row.lines?.some(line => line.reservedQty !== undefined)) continue
+            || !row.reserveReadComplete || !row.lines) continue
           const snapshot = row.lines.filter(line => line.reservedQty !== undefined).map(line => ({
             itemGuid: line.itemGuid, lineNumber: line.lineNumber, qty: line.qty, reservedQty: line.reservedQty,
           }))
@@ -45,6 +46,7 @@ export function runOrderSync() {
         applied = applyOnecStatuses(rows, deps, { suppressLineNote: !!onec.completeOrderLines, skipLineStorage: !!onec.completeOrderLines, requireOwnership: !!onec.completeOrderLines })
       },
     }, sqliteSyncStore(useDb()))
+    let dealSync: { checked: number, changed: number, failed: number } | undefined
     if (run.status === 'failed') console.error(`[sync:orders] statuses: ${run.error}`)
     if (run.status === 'done') {
       // После отказа 1С ранее сохранённая дата может быть устаревшей.
@@ -63,17 +65,19 @@ export function runOrderSync() {
           const withReserve = lines.map((line) => {
             const fresh = reserves.find(old => old.itemGuid.toLowerCase() === line.itemGuid.toLowerCase() && old.lineNumber === line.lineNumber && old.qty === line.qty)
             const previousMatch = previous.find(old => old.guid === line.itemGuid.toLowerCase() && old.lineNumber === line.lineNumber && old.qty === line.qty)
-            const reservedQty = fresh?.reservedQty ?? previousMatch?.reservedQty
+            const reservedQty = saved ? fresh?.reservedQty : previousMatch?.reservedQty
             return reservedQty === undefined ? line : { ...line, reservedQty }
           })
           applyOnecLines(order, withReserve, deps.orders, { suppressNote: true })
         })
+        dealSync = { checked: dealResult.checked, changed: dealResult.changed, failed: dealResult.failed }
+        if (dealResult.failed) console.error(`[sync:orders] deal rows: ${dealResult.failed} failed of ${dealResult.checked}`)
         eligible = new Set(dealResult.statusEligible)
       }
       summary.reported += await reportToCrm(deps, () => deps.b24.stages(), eligible)
       summary.reported += await reportPaymentDue(deps)
     }
-    return { ...summary, statuses: applied, statusRun: run.status }
+    return { ...summary, statuses: applied, statusRun: run.status, ...(dealSync ? { dealSync } : {}) }
   })().finally(() => {
     running = undefined
   })
