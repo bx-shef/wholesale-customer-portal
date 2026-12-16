@@ -18,7 +18,7 @@ describe('синхронизация по свежим данным', () => {
       dealRowsForSync: async () => [],
       dealAmountForSync: async () => 0,
       dealAutoAmountForSync: async () => true,
-      dealClosedForSync: async () => false,
+      dealRowsWriteSafe: async () => true,
       syncDealRows: async () => { writes++; return 'changed' },
       hasDealSyncComment: async () => false,
       commentDealSync: async () => {},
@@ -47,7 +47,7 @@ describe('ошибка подтверждения суммы', () => {
       dealRowsForSync: async () => [],
       dealAmountForSync: async () => 0,
       dealAutoAmountForSync: async () => true,
-      dealClosedForSync: async () => false,
+      dealRowsWriteSafe: async () => true,
       syncDealRows: async () => { attempts++; throw new DealRowsMismatchError('mismatch') },
       hasDealSyncComment: async () => false,
       commentDealSync: async () => {},
@@ -79,7 +79,7 @@ describe('восстановление после неподтверждённо
       dealRowsForSync: async () => desired,
       dealAmountForSync: async () => amount,
       dealAutoAmountForSync: async () => true,
-      dealClosedForSync: async () => false,
+      dealRowsWriteSafe: async () => true,
       syncDealRows: async () => 'same',
       hasDealSyncComment: async () => false,
       commentDealSync: async () => {},
@@ -112,7 +112,7 @@ describe('восстановление карантина без незавер�
       dealRowsForSync: async () => desired,
       dealAmountForSync: async () => 24,
       dealAutoAmountForSync: async () => automatic,
-      dealClosedForSync: async () => false,
+      dealRowsWriteSafe: async () => true,
       syncDealRows: async () => 'same',
       hasDealSyncComment: async () => false,
       commentDealSync: async () => {},
@@ -143,7 +143,7 @@ describe('очередь синхронизации сделки', () => {
       dealRowsForSync: async () => current,
       dealAmountForSync: async () => current.reduce((sum, row) => sum + row.PRICE * row.QUANTITY, 0),
       dealAutoAmountForSync: async () => true,
-      dealClosedForSync: async () => false,
+      dealRowsWriteSafe: async () => true,
       syncDealRows: async (_id, _request, rows) => { if (sameDealRows(rows, current)) return 'same'; current = rows; writes++; return 'changed' },
       hasDealSyncComment: async (_id, marker) => comments.some(text => text.includes(marker)),
       commentDealSync: async (_id, _request, _expected, text) => { comments.push(text); if (lost) { lost = false; throw new Error('lost') } },
@@ -171,7 +171,7 @@ describe('очередь при недоступной ленте', () => {
       dealRowsForSync: async () => current,
       dealAmountForSync: async () => current.reduce((sum, row) => sum + row.PRICE * row.QUANTITY, 0),
       dealAutoAmountForSync: async () => true,
-      dealClosedForSync: async () => false,
+      dealRowsWriteSafe: async () => true,
       syncDealRows: async (_id, _request, rows) => { if (sameDealRows(rows, current)) return 'same'; current = rows; writes++; return 'changed' },
       hasDealSyncComment: async (_id, marker) => comments.some(text => text.includes(marker)),
       commentDealSync: async (_id, _request, _expected, text) => { if (!available) throw new Error('offline'); comments.push(text) },
@@ -233,7 +233,7 @@ describe('недоступен список комментариев', () => {
       dealRowsForSync: async () => current,
       dealAmountForSync: async () => current.reduce((sum, row) => sum + row.PRICE * row.QUANTITY, 0),
       dealAutoAmountForSync: async () => true,
-      dealClosedForSync: async () => false,
+      dealRowsWriteSafe: async () => true,
       syncDealRows: async (_id, _request, rows) => { if (sameDealRows(rows, current)) return 'same'; current = rows; writes++; return 'changed' },
       hasDealSyncComment: async (_id, marker) => { if (!listAvailable) throw new Error('offline'); return comments.some(text => text.includes(marker)) },
       commentDealSync: async (_id, _request, _expected, text) => { comments.push(text) },
@@ -261,7 +261,7 @@ describe('очередь с постоянно ошибочными заметк
       dealRowsForSync: async () => desired,
       dealAmountForSync: async () => 24,
       dealAutoAmountForSync: async () => true,
-      dealClosedForSync: async () => false,
+      dealRowsWriteSafe: async () => true,
       syncDealRows: async () => 'same',
       hasDealSyncComment: async () => false,
       commentDealSync: async (_id, _request, _expected, text) => { if (text !== 'text50') throw new Error('bad'); sent.push(text) },
@@ -287,7 +287,7 @@ describe('расхождение только суммы сделки', () => {
       dealRowsForSync: async () => desired,
       dealAmountForSync: async () => 10,
       dealAutoAmountForSync: async () => true,
-      dealClosedForSync: async () => false,
+      dealRowsWriteSafe: async () => true,
       syncDealRows: async () => 'changed',
       hasDealSyncComment: async () => false,
       commentDealSync: async (_id, _request, _expected, text) => { comments.push(text) },
@@ -312,7 +312,7 @@ describe('новые данные 1С после потерянного отве
       dealRowsForSync: async () => current,
       dealAmountForSync: async () => 0,
       dealAutoAmountForSync: async () => true,
-      dealClosedForSync: async () => false,
+      dealRowsWriteSafe: async () => true,
       syncDealRows: async (_id, _request, next) => { writes.push(next); current = next; return 'changed' },
       hasDealSyncComment: async () => false,
       commentDealSync: async () => {},
@@ -337,7 +337,7 @@ describe('доставка подтверждённого комментария
       dealRowsForSync: async () => desired,
       dealAmountForSync: async () => 24,
       dealAutoAmountForSync: async () => true,
-      dealClosedForSync: async () => false,
+      dealRowsWriteSafe: async () => true,
       syncDealRows: async () => { writes++; return 'changed' },
       hasDealSyncComment: async () => false,
       commentDealSync: async (_id, _request, _expected, text) => { comments.push(text) },
@@ -369,7 +369,7 @@ describe('подтверждённая кассовая выдача', () => {
       dealRowsForSync: async () => own ? [] : null,
       dealAmountForSync: async () => 0,
       dealAutoAmountForSync: async () => true,
-      dealClosedForSync: async () => false,
+      dealRowsWriteSafe: async () => true,
       syncDealRows: async () => { writes++; return 'changed' },
       hasDealSyncComment: async () => false,
       commentDealSync: async () => {},
@@ -403,7 +403,7 @@ describe('самостоятельный проход очереди комме�
       dealRowsForSync: async () => desired,
       dealAmountForSync: async () => 24,
       dealAutoAmountForSync: async () => true,
-      dealClosedForSync: async () => false,
+      dealRowsWriteSafe: async () => true,
       syncDealRows: async () => { throw new Error('товары не должны записываться') },
       hasDealSyncComment: async (_id, marker) => comments.some(text => text.includes(marker)),
       commentDealSync: async (_id, _request, _expected, text) => { comments.push(text) },
@@ -421,14 +421,14 @@ describe('закрытая сделка с непроверенной копие
     db.exec(`CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
       CREATE TABLE order_request (id INTEGER, deal_id INTEGER, request_id TEXT, onec_order_guid TEXT, client_guid TEXT, company_id INTEGER, currency TEXT, status TEXT, crm_status TEXT, copy_done INTEGER);
       INSERT INTO order_request VALUES (30, 68408, 'request', 'guid', 'client', 1, 'BYN', 'delivered', 'delivered', 0)`)
-    let writes = 0
+    const writes = 0
     let applied = 0
     const api: DealSyncApi = {
       dealRowsForSync: async () => [],
       dealAmountForSync: async () => 0,
       dealAutoAmountForSync: async () => true,
-      dealClosedForSync: async () => true,
-      syncDealRows: async () => { writes++; return 'changed' },
+      dealRowsWriteSafe: async () => false,
+      syncDealRows: async () => 'skip',
       hasDealSyncComment: async () => false,
       commentDealSync: async () => {},
     }
@@ -444,6 +444,33 @@ describe('закрытая сделка с непроверенной копие
       expect(writes).toBe(0)
     }
     finally { log.mockRestore(); db.close() }
+  })
+})
+
+describe('порядок синхронизации CRM и кабинета', () => {
+  it('обновляет кабинет только после подтверждённой записи сделки', async () => {
+    const db = new DatabaseSync(':memory:')
+    db.exec(`CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE order_request (id INTEGER, deal_id INTEGER, request_id TEXT, onec_order_guid TEXT, client_guid TEXT, company_id INTEGER, currency TEXT, status TEXT, crm_status TEXT);
+      INSERT INTO order_request VALUES (30, 68408, 'request', 'guid', 'client', 1, 'BYN', 'delivered', 'delivered')`)
+    let result: 'skip' | 'changed' = 'skip'
+    let applied = 0
+    const api: DealSyncApi = {
+      dealRowsForSync: async () => [], dealAmountForSync: async () => 0,
+      dealAutoAmountForSync: async () => true, dealRowsWriteSafe: async () => true,
+      syncDealRows: async () => result, hasDealSyncComment: async () => false, commentDealSync: async () => {},
+    }
+    const read = async () => [{ itemGuid: 'item', qty: 2, price: 10, total: 24, netTotal: 20, vatAmount: 4, vatRate: 20, cancelled: false }]
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const run = () => syncDealRowsBatch(db, api, read, () => ({ name: 'Товар', sku: '', unit: 'шт' }), () => { applied++ })
+      expect((await run()).failed).toBe(1)
+      expect(applied).toBe(0)
+      result = 'changed'
+      expect((await run()).changed).toBe(1)
+      expect(applied).toBe(1)
+    }
+    finally { warn.mockRestore(); db.close() }
   })
 })
 
@@ -464,7 +491,7 @@ describe('независимый проход заметок', () => {
       dealRowsForSync: async () => [],
       dealAmountForSync: async () => 0,
       dealAutoAmountForSync: async () => true,
-      dealClosedForSync: async () => false,
+      dealRowsWriteSafe: async () => true,
       syncDealRows: async () => { writes++; return 'changed' },
       hasDealSyncComment: async () => { signal(); await gate; return false },
       commentDealSync: async () => {},
@@ -493,7 +520,7 @@ describe('карантин при кассе или удалении', () => {
       dealRowsForSync: async () => desired,
       dealAmountForSync: async () => 24,
       dealAutoAmountForSync: async () => true,
-      dealClosedForSync: async () => false,
+      dealRowsWriteSafe: async () => true,
       syncDealRows: async () => { writes++; return 'changed' },
       hasDealSyncComment: async () => false,
       commentDealSync: async () => {},

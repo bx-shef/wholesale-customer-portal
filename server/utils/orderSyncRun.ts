@@ -67,9 +67,9 @@ export function runOrderSync() {
         const dealResult = await syncDealRowsBatch(useDb(), deps.b24, (guid, expected) => onec.completeOrderLines!(guid, expected), (guid) => {
           const item = useCatalog().item(guid)
           return item ? { name: item.name, sku: item.sku, unit: item.unit } : undefined
-        }, (guid, lines) => {
-          const order = deps.orders.findForStatus(guid)
-          if (!order) return
+        }, (expected, lines) => {
+          const order = deps.orders.byId(expected.id)
+          if (!order || order.onec_order_guid !== expected.onecGuid || order.client_guid !== expected.clientGuid) throw new Error('Portal order identity changed before update')
           // Резерв приходит отдельным обменом; сохраняем его только у неизменившейся строки.
           const previous = order.onec_lines ? JSON.parse(order.onec_lines) as import('../../shared/orderLines').OnecLine[] : []
           const saved = state.prepare('SELECT value FROM app_state WHERE key = ?').get(`deal-rows-reserve:${order.id}`) as { value: string } | undefined

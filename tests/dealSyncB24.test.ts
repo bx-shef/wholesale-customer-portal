@@ -117,4 +117,34 @@ describe('сохранение товарных строк сделки', () => 
     expect(writes).toBe(1)
   })
 
+
+  it('разрешает закрытую сделку только после окна робота и отсутствия необработанных копий', async () => {
+    const now = Date.parse('2026-12-11T12:00:00Z')
+    let deal = { originatorId: DEAL_ORIGINATOR, originId: 'req', companyId: 1, currencyId: 'BYN', stageSemanticId: 'S', categoryId: 2, movedTime: '2026-12-11T11:00:01Z' }
+    let candidates: Record<string, unknown>[] = []
+    let copyRows: unknown[] = []
+    const api = createB24Orders(async (method) => {
+      if (method === 'crm.item.get') return { item: deal }
+      if (method === 'crm.category.list') return { categories: [{ id: 2, name: 'А_ФЕРМЕРЫ' }] }
+      if (method === 'crm.status.list') return [{ STATUS_ID: 'C2:BASE', NAME: 'База клиентов', SORT: 10 }]
+      if (method === 'crm.deal.list') return candidates
+      if (method === 'crm.deal.productrows.get') return copyRows
+      throw new Error(method)
+    }, { now: () => now })
+    const expected = { companyId: 1, currency: 'BYN' }
+    expect(await api.dealRowsWriteSafe(11, 'req', expected)).toBe(false)
+    deal = { ...deal, movedTime: '2026-12-11T10:00:00Z' }
+    expect(await api.dealRowsWriteSafe(11, 'req', expected)).toBe(true)
+    candidates = [{ ID: '12', COMPANY_ID: '1', CATEGORY_ID: '2', STAGE_ID: 'C2:BASE', CLOSED: 'N', DATE_CREATE: '2026-12-11T10:00:01Z', OPPORTUNITY: '5' }]
+    expect(await api.dealRowsWriteSafe(11, 'req', expected)).toBe(false)
+    candidates[0]!.OPPORTUNITY = '0'
+    copyRows = [{ PRODUCT_NAME: 'ещё не очищен', QUANTITY: 1, PRICE: 1 }]
+    expect(await api.dealRowsWriteSafe(11, 'req', expected)).toBe(false)
+    copyRows = []
+    expect(await api.dealRowsWriteSafe(11, 'req', expected)).toBe(true)
+    delete candidates[0]!.OPPORTUNITY
+    expect(await api.dealRowsWriteSafe(11, 'req', expected)).toBe(false)
+    expect(await api.dealRowsWriteSafe(11, 'other', expected)).toBeNull()
+  })
+
 })

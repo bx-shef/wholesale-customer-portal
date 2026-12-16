@@ -171,6 +171,53 @@ export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
     return { list, key: list.length ? JSON.stringify([...list].sort()) : '' }
   }
 
+  /** Закрытая сделка безопасна после окна робота, если рядом нет незавершённой копии. */
+  const rowsWriteSafe = async (dealId: number, requestId: string, expected: { companyId: number, currency: string }): Promise<boolean | null> => {
+    const deal = await getDeal(dealId)
+    if (!deal || deal.originatorId !== DEAL_ORIGINATOR || deal.originId !== requestId || Number(deal.companyId) !== expected.companyId || deal.currencyId !== expected.currency) return null
+    const semantic = String(deal.stageSemanticId ?? '')
+    if (semantic === 'P') return true
+    if (semantic !== 'S' && semantic !== 'F') return null
+    const moved = Date.parse(String(deal.movedTime ?? ''))
+    if (!Number.isFinite(moved) || clock() - moved < 60 * 60_000) return false
+    const categoryId = Number(deal.categoryId)
+    const base = stageByRole(await getStages(), categoryId, 'base')
+    if (!base) return false
+    const from = moved - COPY_BEFORE_MS
+    const to = moved + COPY_AFTER_MS
+    let previousId = 0
+    for (let start = 0; start < 10000; start += 50) {
+      const candidates = await call('crm.deal.list', {
+        filter: { COMPANY_ID: expected.companyId, CATEGORY_ID: categoryId, STAGE_ID: base.id, CLOSED: 'N', '>=DATE_CREATE': b24Time(from), '<=DATE_CREATE': b24Time(to) },
+        select: ['ID', 'COMPANY_ID', 'CATEGORY_ID', 'STAGE_ID', 'CLOSED', 'DATE_CREATE', 'OPPORTUNITY'],
+        order: { ID: 'ASC' }, start,
+      }) as Array<Record<string, unknown>>
+      if (!Array.isArray(candidates)) throw new Error('CRM copy candidates unavailable')
+      for (const row of candidates) {
+        const id = Number(row.ID)
+        const created = Date.parse(String(row.DATE_CREATE ?? ''))
+        if (!Number.isSafeInteger(id) || id <= 0 || !Number.isFinite(created)
+          || row.COMPANY_ID === undefined || row.COMPANY_ID === null || row.CATEGORY_ID === undefined || row.CATEGORY_ID === null
+          || row.STAGE_ID === undefined || row.STAGE_ID === null || row.CLOSED === undefined || row.CLOSED === null
+          || row.OPPORTUNITY === undefined || row.OPPORTUNITY === null || String(row.OPPORTUNITY).trim() === '') return false
+        if (id === dealId || Number(row.COMPANY_ID) !== expected.companyId || Number(row.CATEGORY_ID) !== categoryId || String(row.STAGE_ID) !== base.id || row.CLOSED !== 'N' || created < from || created > to) continue
+        const amount = Number(row.OPPORTUNITY)
+        if (!Number.isFinite(amount) || amount < 0 || Math.round(amount * 100) !== 0 || (await rowsOf(id)).key) return false
+      }
+      if (candidates.length < 50) {
+        const latest = await getDeal(dealId)
+        return !!latest && latest.originatorId === DEAL_ORIGINATOR && latest.originId === requestId
+          && Number(latest.companyId) === expected.companyId && latest.currencyId === expected.currency
+          && Number(latest.categoryId) === categoryId && String(latest.stageSemanticId ?? '') === semantic
+          && String(latest.movedTime ?? '') === String(deal.movedTime ?? '')
+      }
+      const lastId = Number(candidates[candidates.length - 1]?.ID)
+      if (!Number.isSafeInteger(lastId) || lastId <= previousId) return false
+      previousId = lastId
+    }
+    return false
+  }
+
   const activityStage = async (categoryId: number) => {
     const st = stageByRole(await getStages(), categoryId, 'activity')
     if (!st) throw new Error(`Deal category ${categoryId} has no stage «Проявил активность»`)
@@ -457,12 +504,8 @@ export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
       return amount
     },
 
-    async dealClosedForSync(dealId: number, requestId: string, expected: { companyId: number, currency: string }): Promise<boolean | null> {
-      const deal = await getDeal(dealId)
-      if (!deal || deal.originatorId !== DEAL_ORIGINATOR || deal.originId !== requestId || Number(deal.companyId) !== expected.companyId || deal.currencyId !== expected.currency) return null
-      const semantic = String(deal.stageSemanticId ?? '')
-      if (!['P', 'S', 'F'].includes(semantic)) return null
-      return semantic !== 'P'
+    async dealRowsWriteSafe(dealId: number, requestId: string, expected: { companyId: number, currency: string }): Promise<boolean | null> {
+      return rowsWriteSafe(dealId, requestId, expected)
     },
 
     async dealAutoAmountForSync(dealId: number, requestId: string, expected: { companyId: number, currency: string }): Promise<boolean> {
@@ -504,18 +547,21 @@ export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
       const beforeWrite = await getDeal(dealId)
       if (!beforeWrite || beforeWrite.originatorId !== DEAL_ORIGINATOR || beforeWrite.originId !== requestId || Number(beforeWrite.companyId) !== expected.companyId || beforeWrite.currencyId !== expected.currency || beforeWrite.isManualOpportunity !== 'N') return 'skip'
       if (beforeWrite.opportunity === null || beforeWrite.opportunity === undefined || String(beforeWrite.opportunity).trim() === '' || !Number.isFinite(Number(beforeWrite.opportunity))) throw new DealRowsMismatchError('CRM amount is unavailable before write')
-      const stageSemantic = String(beforeWrite.stageSemanticId ?? '')
-      if (stageSemantic !== 'P') return 'skip'
+      if (await rowsWriteSafe(dealId, requestId, expected) !== true) return 'skip'
+      const latest = await getDeal(dealId)
+      if (!latest || latest.originatorId !== DEAL_ORIGINATOR || latest.originId !== requestId || Number(latest.companyId) !== expected.companyId || latest.currencyId !== expected.currency || latest.isManualOpportunity !== 'N' || latest.stageSemanticId !== beforeWrite.stageSemanticId || latest.movedTime !== beforeWrite.movedTime) return 'skip'
+      if (latest.opportunity === null || latest.opportunity === undefined || String(latest.opportunity).trim() === '' || !Number.isFinite(Number(latest.opportunity))) throw new DealRowsMismatchError('CRM amount is unavailable before write')
       if (rows.length || !sameDealRows(rows, before)) await call('crm.deal.productrows.set', { id: dealId, rows })
       if (!rows.length) {
         const emptyDeal = await getDeal(dealId)
         if (!emptyDeal || emptyDeal.originatorId !== DEAL_ORIGINATOR || emptyDeal.originId !== requestId || Number(emptyDeal.companyId) !== expected.companyId || emptyDeal.currencyId !== expected.currency || emptyDeal.isManualOpportunity !== 'N') {
           throw new DealRowsMismatchError('CRM deal identity changed after clearing rows')
         }
-        const emptyStage = String(emptyDeal.stageSemanticId ?? '')
-        if (emptyStage !== 'P') throw new DealRowsMismatchError('CRM stage changed after clearing rows')
-        if (emptyDeal.opportunity === null || emptyDeal.opportunity === undefined || String(emptyDeal.opportunity).trim() === '' || !Number.isFinite(Number(emptyDeal.opportunity))) throw new DealRowsMismatchError('CRM amount is unavailable after clearing rows')
-        if (Math.round(Number(emptyDeal.opportunity) * 100) !== 0) await call('crm.item.update', { entityTypeId: 2, id: dealId, fields: { opportunity: 0, isManualOpportunity: 'N' } })
+        if (await rowsWriteSafe(dealId, requestId, expected) !== true) throw new DealRowsMismatchError('CRM stage changed after clearing rows')
+        const latestEmpty = await getDeal(dealId)
+        if (!latestEmpty || latestEmpty.originatorId !== DEAL_ORIGINATOR || latestEmpty.originId !== requestId || Number(latestEmpty.companyId) !== expected.companyId || latestEmpty.currencyId !== expected.currency || latestEmpty.isManualOpportunity !== 'N' || latestEmpty.stageSemanticId !== emptyDeal.stageSemanticId || latestEmpty.movedTime !== emptyDeal.movedTime) throw new DealRowsMismatchError('CRM deal changed after clearing rows')
+        if (latestEmpty.opportunity === null || latestEmpty.opportunity === undefined || String(latestEmpty.opportunity).trim() === '' || !Number.isFinite(Number(latestEmpty.opportunity))) throw new DealRowsMismatchError('CRM amount is unavailable after clearing rows')
+        if (Math.round(Number(latestEmpty.opportunity) * 100) !== 0) await call('crm.item.update', { entityTypeId: 2, id: dealId, fields: { opportunity: 0, isManualOpportunity: 'N' } })
       }
       const after = await readRows()
       const confirmed = await getDeal(dealId)

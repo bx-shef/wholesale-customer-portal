@@ -19,7 +19,7 @@ export interface DealSyncApi {
   dealRowsForSync(dealId: number, requestId: string, expected: { companyId: number, currency: string }): Promise<DealRowSummary[] | null>
   dealAmountForSync(dealId: number, requestId: string, expected: { companyId: number, currency: string }): Promise<number | null>
   dealAutoAmountForSync(dealId: number, requestId: string, expected: { companyId: number, currency: string }): Promise<boolean>
-  dealClosedForSync(dealId: number, requestId: string, expected: { companyId: number, currency: string }): Promise<boolean | null>
+  dealRowsWriteSafe(dealId: number, requestId: string, expected: { companyId: number, currency: string }): Promise<boolean | null>
   syncDealRows(dealId: number, requestId: string, rows: SyncedDealRow[], expected: { companyId: number, currency: string }): Promise<'changed' | 'same' | 'skip'>
   hasDealSyncComment(dealId: number, marker: string): Promise<boolean>
   commentDealSync(dealId: number, requestId: string, expected: { companyId: number, currency: string }, text: string): Promise<void>
@@ -173,7 +173,7 @@ export async function syncDealRowsBatch(
   api: DealSyncApi,
   readLines: (guid: string, expected: { orderId: number, dealId: number, clientGuid: string, currency: string, status?: string, documentVersion?: string }) => Promise<import('../../shared/onec/schemas').OrderStatusRowT['lines']>,
   lookup: (guid: string) => import('../../shared/dealRowsFromOnec').ProductIdentity | undefined,
-  applyPortalLines?: (guid: string, lines: NonNullable<import('../../shared/onec/schemas').OrderStatusRowT['lines']>) => void,
+  applyPortalLines?: (order: { id: number, onecGuid: string, clientGuid: string }, lines: NonNullable<import('../../shared/onec/schemas').OrderStatusRowT['lines']>) => void,
 ): Promise<{ checked: number, changed: number, failed: number, statusEligible: number[], verifiedRows: Record<number, SyncedDealRow[]> }> {
   const key = 'deal-rows-sync-cursor'
   const cursor = Number((db.prepare('SELECT value FROM app_state WHERE key = ?').get(key) as { value: string } | undefined)?.value ?? 0)
@@ -219,11 +219,8 @@ export async function syncDealRowsBatch(
       const fresh = verifiedFresh ?? await readLines(order.onecGuid, { orderId: order.id, dealId: order.dealId, clientGuid: order.clientGuid, currency: order.currency, status: order.status, ...(documentVersion ? { documentVersion } : {}) })
       if (!fresh?.length) throw new Error('Fresh order lines unavailable')
       const rows = prepareRows(fresh, lookup)
-      const closed = await api.dealClosedForSync(order.dealId, order.requestId, order)
-      if (closed === null) throw new Error('CRM deal identity not confirmed')
-      if (closed) throw new Error('Closed deal requires verified robot copy handling')
-      applyPortalLines?.(order.onecGuid, fresh)
       const outcome = await reconcileDeal(db, api, order, rows)
+      if (outcome !== 'skip') applyPortalLines?.(order, fresh)
       if (outcome === 'changed') result.changed++
       if (outcome === 'skip') { result.failed++; console.warn(`[orders:deal-rows] order ${order.id}: deal identity not confirmed`) }
       if (outcome !== 'skip' && statusCurrent && (order.status !== 'cancelled' || fresh.every(line => line.cancelled))) {
@@ -244,7 +241,7 @@ export async function syncDealRowsBatch(
         // Кассовые товары не перезаписываем; строки для ЛК проверены прямым чтением.
         try {
           if (await api.dealRowsForSync(order.dealId, order.requestId, order) !== null) {
-            applyPortalLines?.(order.onecGuid, error.lines)
+            applyPortalLines?.(order, error.lines)
             if (order.status === 'delivered') result.statusEligible.push(order.id)
           }
           else result.failed++
