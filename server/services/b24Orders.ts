@@ -4,10 +4,15 @@
  * ближайший «Заказать звонок» — делом ответственному за компанию.
  * Транспорт — `call(method, params)` (B24Hook), в тестах — подделка.
  */
+import { sameDealRows, type SyncedDealRow } from '../../shared/dealRowsFromOnec'
 import { chooseDeal, FEEDER_FUNNELS, isKeyDeal, KEY_DEAL_ORIGIN, LK_ORIGINATOR, FUNNEL_A, FUNNEL_B, initialStage, LEGACY_FUNNEL, stageByRole, stageCategory, type ClientDeal, type FunnelStage } from '../../shared/dealFunnels'
 import { neutralizeBb } from '../../shared/cart'
 import { lineAmounts, sumMoney } from '../../shared/vat'
 import { isNotFound, type B24Call } from './b24Access'
+
+export class DealRowsMismatchError extends Error {
+  override name = 'DealRowsMismatchError'
+}
 
 /** Источник сделок ЛК: по паре ORIGINATOR_ID + ORIGIN_ID повторная отправка находит уже созданную. */
 export const DEAL_ORIGINATOR = LK_ORIGINATOR
@@ -429,6 +434,61 @@ export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
       const list = want.list.map(([name, qty]) => `${name} — ${qty}`).join('; ')
       await call('crm.timeline.comment.add', { fields: { ENTITY_ID: id, ENTITY_TYPE: 'deal', COMMENT: neutralizeBb(`ЛК убрал из копии закрытой сделки №${dealId} товары и сумму${sameComments ? ' и комментарий заявки' : ''}: ${list}`) } })
       return 'cleared'
+    },
+
+    async dealRowsForSync(dealId: number, requestId: string, expected: { companyId: number, currency: string }): Promise<Array<{ PRODUCT_NAME?: string, QUANTITY?: number | string, PRICE?: number | string, TAX_RATE?: number | string | null }> | null> {
+      const deal = await getDeal(dealId)
+      if (!deal || deal.originatorId !== DEAL_ORIGINATOR || deal.originId !== requestId || Number(deal.companyId) !== expected.companyId || deal.currencyId !== expected.currency) return null
+      return await call('crm.deal.productrows.get', { id: dealId }) as Array<{ PRODUCT_NAME?: string, QUANTITY?: number | string, PRICE?: number | string, TAX_RATE?: number | string | null }>
+    },
+
+    /** Повтор после потери ответа на комментарий: ищем идентификатор операции в ленте. */
+    async hasDealSyncComment(dealId: number, marker: string): Promise<boolean> {
+      for (let start = 0; start < 10000; start += 50) {
+        const rows = await call('crm.timeline.comment.list', {
+          filter: { ENTITY_ID: dealId, ENTITY_TYPE: 'deal' }, select: ['ID', 'COMMENT'], order: { ID: 'DESC' }, start,
+        }) as Array<{ COMMENT?: string }>
+        if (!Array.isArray(rows)) throw new Error('CRM comments response invalid')
+        if (rows.some(row => row.COMMENT?.includes(marker))) return true
+        if (rows.length < 50) return false
+      }
+      throw new Error('CRM comments pagination limit exceeded')
+    },
+    /** Заменить товары только в сделке этой заявки и подтвердить результат чтением. */
+    async syncDealRows(dealId: number, requestId: string, rows: SyncedDealRow[], expected: { companyId: number, currency: string }): Promise<'changed' | 'same' | 'skip'> {
+      const deal = await getDeal(dealId)
+      if (!deal || deal.originatorId !== DEAL_ORIGINATOR || deal.originId !== requestId || Number(deal.companyId) !== expected.companyId || deal.currencyId !== expected.currency) return 'skip'
+      if (deal.isManualOpportunity !== 'N') throw new DealRowsMismatchError('CRM manual amount is enabled or unknown')
+      const readRows = async () => await call('crm.deal.productrows.get', { id: dealId }) as Array<{
+        PRODUCT_NAME?: string
+        QUANTITY?: number | string
+        PRICE?: number | string
+        TAX_RATE?: number | string | null
+      }>
+      const before = await readRows()
+      if (sameDealRows(rows, before)) {
+        const totalCents = rows.reduce((sum, row) => sum + Math.round(row.PRICE * row.QUANTITY * 100), 0)
+        if (Math.round(Number(deal.opportunity) * 100) !== totalCents) throw new DealRowsMismatchError('CRM amount differs from synchronized rows')
+        return 'same'
+      }
+      const beforeWrite = await getDeal(dealId)
+      if (!beforeWrite || beforeWrite.originatorId !== DEAL_ORIGINATOR || beforeWrite.originId !== requestId || Number(beforeWrite.companyId) !== expected.companyId || beforeWrite.currencyId !== expected.currency || beforeWrite.isManualOpportunity !== 'N') return 'skip'
+      await call('crm.deal.productrows.set', { id: dealId, rows })
+      const after = await readRows()
+      const confirmed = await getDeal(dealId)
+      const totalCents = rows.reduce((sum, row) => sum + Math.round(row.PRICE * row.QUANTITY * 100), 0)
+      if (!confirmed || confirmed.originatorId !== DEAL_ORIGINATOR || confirmed.originId !== requestId || Number(confirmed.companyId) !== expected.companyId || confirmed.currencyId !== expected.currency
+        || !sameDealRows(rows, after) || Math.round(Number(confirmed.opportunity) * 100) !== totalCents) {
+        throw new DealRowsMismatchError('CRM did not confirm synchronized rows and amount')
+      }
+      return 'changed'
+    },
+    async commentDealSync(dealId: number, requestId: string, expected: { companyId: number, currency: string }, text: string): Promise<void> {
+      const deal = await getDeal(dealId)
+      if (!deal || deal.originatorId !== DEAL_ORIGINATOR || deal.originId !== requestId || Number(deal.companyId) !== expected.companyId || deal.currencyId !== expected.currency) {
+        throw new Error('CRM deal identity changed before comment')
+      }
+      await call('crm.timeline.comment.add', { fields: { ENTITY_ID: dealId, ENTITY_TYPE: 'deal', COMMENT: text } })
     },
 
     async comment(dealId: number, text: string): Promise<void> {

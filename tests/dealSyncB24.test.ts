@@ -1,0 +1,59 @@
+import { describe, expect, it } from 'vitest'
+import { createB24Orders, DEAL_ORIGINATOR } from '../server/services/b24Orders'
+import type { SyncedDealRow } from '../shared/dealRowsFromOnec'
+
+const rows: SyncedDealRow[] = [{ PRODUCT_ID: 0, PRODUCT_NAME: 'Товар', PRICE: 798.34 / 96, PRICE_EXCLUSIVE: 665.28 / 96, PRICE_NETTO: 665.28 / 96, QUANTITY: 96, MEASURE_NAME: 'шт', TAX_RATE: 20, TAX_INCLUDED: 'N', SORT: 10 }]
+
+describe('сохранение товарных строк сделки', () => {
+  it('проверяет привязку, итог и повтор после потерянного ответа', async () => {
+    let stored: SyncedDealRow[] = []
+    let lost = true
+    let writes = 0
+    const api = createB24Orders(async (method, params) => {
+      if (method === 'crm.item.get') return { item: { originatorId: DEAL_ORIGINATOR, originId: 'req', companyId: 1, currencyId: 'BYN', isManualOpportunity: 'N', opportunity: stored.length ? 798.34 : 0 } }
+      if (method === 'crm.deal.productrows.get') return stored
+      if (method === 'crm.deal.productrows.set') {
+        stored = params.rows as SyncedDealRow[]
+        writes++
+        if (lost) { lost = false; throw new Error('response lost') }
+        return true
+      }
+      throw new Error(method)
+    })
+    await expect(api.syncDealRows(11, 'req', rows, { companyId: 1, currency: 'BYN' })).rejects.toThrow('response lost')
+    expect(await api.syncDealRows(11, 'req', rows, { companyId: 1, currency: 'BYN' })).toBe('same')
+    expect(writes).toBe(1)
+    expect(await api.syncDealRows(11, 'other', rows, { companyId: 1, currency: 'BYN' })).toBe('skip')
+    expect(writes).toBe(1)
+  })
+
+  it('останавливается при расхождении суммы после записи', async () => {
+    let stored: SyncedDealRow[] = []
+    const api = createB24Orders(async (method, params) => {
+      if (method === 'crm.item.get') return { item: { originatorId: DEAL_ORIGINATOR, originId: 'req', companyId: 1, currencyId: 'BYN', isManualOpportunity: 'N', opportunity: 1 } }
+      if (method === 'crm.deal.productrows.get') return stored
+      if (method === 'crm.deal.productrows.set') { stored = params.rows as SyncedDealRow[]; return true }
+      throw new Error(method)
+    })
+    await expect(api.syncDealRows(11, 'req', rows, { companyId: 1, currency: 'BYN' })).rejects.toThrow('did not confirm')
+  })
+
+  it('не меняет сделку другой компании или валюты и не пишет товары при ручном итоге', async () => {
+    let deal = { originatorId: DEAL_ORIGINATOR, originId: 'req', companyId: 2, currencyId: 'BYN', isManualOpportunity: 'N', opportunity: 0 }
+    let writes = 0
+    const api = createB24Orders(async (method) => {
+      if (method === 'crm.item.get') return { item: deal }
+      if (method === 'crm.deal.productrows.get') return []
+      if (method === 'crm.deal.productrows.set') { writes++; return true }
+      throw new Error(method)
+    })
+    const expected = { companyId: 1, currency: 'BYN' }
+    expect(await api.syncDealRows(11, 'req', rows, expected)).toBe('skip')
+    deal = { ...deal, companyId: 1, currencyId: 'EUR' }
+    expect(await api.syncDealRows(11, 'req', rows, expected)).toBe('skip')
+    deal = { ...deal, currencyId: 'BYN', isManualOpportunity: 'Y' }
+    await expect(api.syncDealRows(11, 'req', rows, expected)).rejects.toThrow('manual amount')
+    expect(writes).toBe(0)
+  })
+
+})

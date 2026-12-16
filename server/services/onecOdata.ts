@@ -279,6 +279,30 @@ export class ODataClient {
     return body.value as T[]
   }
 
+  /** Чтение одного объекта по ключу: некоторые публикации 1С не допускают фильтр Ref_Key. */
+  async getPath<T>(path: string, label: string): Promise<T> {
+    let res: Response
+    try {
+      res = await this.fetchImpl(`${this.base}/${path}?$format=json`, {
+        headers: { authorization: onecAuthHeader(this.options.auth), accept: 'application/json' },
+        signal: AbortSignal.timeout(this.options.timeoutMs ?? 60_000),
+      })
+    }
+    catch (e) {
+      const timeout = e instanceof Error && (e.name === 'TimeoutError' || e.name === 'AbortError')
+      throw new OnecError(timeout ? 'timeout' : 'network', `1C OData ${label}: ${timeout ? 'timeout' : (e as Error).message}`)
+    }
+    if (!res.ok) throw new OnecError('http', `1C OData ${label}: HTTP ${res.status}`, res.status)
+    const text = await readBodyLimited(res, ODATA_MAX_RESPONSE)
+    if (text === null) throw new OnecError('contract', `1C OData ${label}: response is too large`, res.status)
+    try {
+      const body: unknown = JSON.parse(text)
+      if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('object expected')
+      return body as T
+    }
+    catch { throw new OnecError('contract', `1C OData ${label}: invalid object`, res.status) }
+  }
+
   /**
    * Запись в 1С: `POST`/`PATCH` по готовому пути (`Document_X`, `Document_X(guid'…')/Post()`).
    * Ответ — объект 1С (или пусто у действий); ошибка 1С — текстом до 200 знаков, как у чтения.

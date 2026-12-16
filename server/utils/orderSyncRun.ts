@@ -1,7 +1,8 @@
 // Запуск синхронизации заявок: один на процесс (расписание и ручной вызов не идут вдвоём).
 import type { OrderRequestT, OrderStatusRowT } from '../../shared/onec/schemas'
-import { applyOnecStatuses, reportPaymentDue, reportToCrm, syncOrders } from './orderSync'
+import { applyOnecLines, applyOnecStatuses, reportPaymentDue, reportToCrm, syncOrders } from './orderSync'
 import { runFlow, sqliteSyncStore } from './onecSync'
+import { syncDealRowsBatch } from './dealRowSync'
 
 let running: Promise<unknown> | undefined
 
@@ -28,12 +29,28 @@ export function runOrderSync() {
       key: r => r.orderGuid.toLowerCase(),
       load: p => onec.orderStatus(p),
       consume: async (rows) => {
-        applied = applyOnecStatuses(rows, deps)
+        applied = applyOnecStatuses(rows, deps, { suppressLineNote: !!onec.completeOrderLines })
       },
     }, sqliteSyncStore(useDb()))
     if (run.status === 'failed') console.error(`[sync:orders] statuses: ${run.error}`)
     if (run.status === 'done') {
       // После отказа 1С ранее сохранённая дата может быть устаревшей.
+      if (onec.completeOrderLines) {
+        await syncDealRowsBatch(useDb(), deps.b24, (guid, expected) => onec.completeOrderLines!(guid, expected), (guid) => {
+          const item = useCatalog().item(guid)
+          return item ? { name: item.name, sku: item.sku, unit: item.unit } : undefined
+        }, (guid, lines) => {
+          const order = deps.orders.findForStatus(guid)
+          if (!order) return
+          // Резерв приходит отдельным обменом; сохраняем его только у неизменившейся строки.
+          const previous = order.onec_lines ? JSON.parse(order.onec_lines) as import('../../shared/orderLines').OnecLine[] : []
+          const withReserve = lines.map((line) => {
+            const match = previous.find(old => old.guid === line.itemGuid.toLowerCase() && old.lineNumber === line.lineNumber && old.qty === line.qty)
+            return match?.reservedQty === undefined ? line : { ...line, reservedQty: match.reservedQty }
+          })
+          applyOnecLines(order, withReserve, deps.orders, { suppressNote: true })
+        })
+      }
       summary.reported += await reportToCrm(deps, () => deps.b24.stages())
       summary.reported += await reportPaymentDue(deps)
     }

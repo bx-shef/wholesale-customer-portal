@@ -210,7 +210,7 @@ export async function syncOrders(deps: OrderSyncDeps, options: { deferPaymentDue
 }
 
 /** Строки статусов из 1С → база ЛК. Только вперёд по жизненному циклу; заказы не из ЛК пропускаются. */
-export function applyOnecStatuses(rows: OrderStatusRowT[], deps: Pick<OrderSyncDeps, 'orders' | 'now'>): number {
+export function applyOnecStatuses(rows: OrderStatusRowT[], deps: Pick<OrderSyncDeps, 'orders' | 'now'>, opts: { suppressLineNote?: boolean } = {}): number {
   const iso = (deps.now?.() ?? new Date()).toISOString()
   let applied = 0
   for (const r of rows) {
@@ -218,7 +218,7 @@ export function applyOnecStatuses(rows: OrderStatusRowT[], deps: Pick<OrderSyncD
     if (!order) continue
     deps.orders.setTrip(order.id, r.tripGuid)
     deps.orders.setDeliveryConfirmed(order.id, r.deliveryConfirmed === true)
-    if (r.lines) applyOnecLines(order, r.lines, deps.orders)
+    if (r.lines) applyOnecLines(order, r.lines, deps.orders, { suppressNote: opts.suppressLineNote })
     // Дата платежа — и без смены статуса: 1С ставит её при проведении реализации.
     if (r.paymentDueUncertain) deps.orders.setPaymentDue(order.id, null)
     else if (r.paymentDue) deps.orders.setPaymentDue(order.id, r.paymentDue)
@@ -237,7 +237,7 @@ export function applyOnecStatuses(rows: OrderStatusRowT[], deps: Pick<OrderSyncD
  * состав — без заметки: иначе после выкатки в сделки ушли бы заметки по всем уже правленым
  * заказам разом (отличие от заявки клиент и так видит в «Моих заявках»). Дальше — против прошлого.
  */
-export function applyOnecLines(order: OrderRowDb, rows: NonNullable<OrderStatusRowT['lines']>, orders: Pick<OrderStore, 'setOnecLines'>): boolean {
+export function applyOnecLines(order: OrderRowDb, rows: NonNullable<OrderStatusRowT['lines']>, orders: Pick<OrderStore, 'setOnecLines'>, opts: { suppressNote?: boolean } = {}): boolean {
   const next: OnecLine[] = rows.map(l => ({
     guid: l.itemGuid.toLowerCase(), qty: l.qty, price: l.price, total: l.total, cancelled: l.cancelled,
     ...(l.soldByCashReceipt ? { soldByCashReceipt: true } : {}),
@@ -250,7 +250,7 @@ export function applyOnecLines(order: OrderRowDb, rows: NonNullable<OrderStatusR
   const prev = order.onec_lines ? JSON.parse(order.onec_lines) as OnecLine[] : null
   if (prev && onecLinesKey(prev) === onecLinesKey(next)) return false
   const items = JSON.parse(order.items) as OrderItem[]
-  const note = prev ? lineChangesNote(items.map(i => ({ guid: i.guid, name: i.name, sku: i.sku, unit: i.unit, qty: i.qty, price: i.price })), prev, next) : null
+  const note = prev && !opts.suppressNote ? lineChangesNote(items.map(i => ({ guid: i.guid, name: i.name, sku: i.sku, unit: i.unit, qty: i.qty, price: i.price })), prev, next) : null
   const total = sumMoney(next.filter(l => !l.cancelled).map(l => l.total))
   orders.setOnecLines(order.id, next, total, note ? neutralizeBb(note) : null)
   return true

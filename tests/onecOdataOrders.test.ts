@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { ODataClient } from '../server/services/onecOdata'
 import { addressGuid } from '../server/services/onecOdataClients'
-import { aggregateTrips, CLOSED_SKIP_DAYS, createOdataOrder, orderBody, orderMarker, ORDER_STATE_STATUS, orderStatusOf, orderStatusRow, readDeliveryConfirmed, readOrderLines, orderLinesOf, readOrderStatuses, testOrderGuid } from '../server/services/onecOdataOrders'
+import { aggregateTrips, CLOSED_SKIP_DAYS, createOdataOrder, orderBody, orderMarker, ORDER_STATE_STATUS, orderStatusOf, orderStatusRow, readDeliveryConfirmed, readOrderLines, orderLinesOf, readOrderStatuses, readCompleteOrderLines, testOrderGuid } from '../server/services/onecOdataOrders'
 import { OrderRequest, OrderStatusRow } from '../shared/onec/schemas'
 
 const G = (n: number) => `00000000-0000-0000-0000-${String(n).padStart(12, '0')}`
@@ -16,6 +16,9 @@ function onec(over: { existing?: object[], agreementPartner?: string, agreementS
     const method = init?.method ?? 'GET'
     calls.push({ method, url, body: init?.body ? JSON.parse(String(init.body)) : undefined, headers: init?.headers as Record<string, string> })
     const set = /standard\.odata\/([^?(]+)/.exec(url)![1]!
+    if (method === 'GET' && /Catalog_Валюты\(guid'/.test(url)) return Response.json({ Ref_Key: G(91), Description: 'BYN' })
+    if (method === 'GET' && /Catalog_СтавкиНДС\(guid'/.test(url)) return Response.json(over.extra?.Catalog_СтавкиНДС?.[0] ?? {})
+    if (method === 'GET' && /Document_ЗаказКлиента\(guid'/.test(url)) return Response.json({ НомерПоДаннымКлиента: 'ЛК-71', Партнер_Key: PARTNER, Валюта_Key: G(91), ...over.existing?.[0], Товары: over.extra?.Document_ЗаказКлиента_Товары ?? [] })
     if (method === 'POST') return over.post ? over.post(JSON.parse(String(init!.body))) : Response.json({ Ref_Key: G(77), Number: 'ЗК-0001' }, { status: 201 })
     if (over.fail?.includes(set)) return new Response('no', { status: 500 })
     const data: Record<string, unknown[]> = {
@@ -572,5 +575,29 @@ describe('закрытие заказа через чек ККМ', () => {
     const { row } = await read('#касса', [receiptLine, { ...receiptLine, LineNumber: '2', ПричинаОтмены_Key: G(90) }])
     expect(row.status).toBe('delivered')
     expect(row.lines?.map(line => line.cancelled)).toEqual([false, true])
+  })
+})
+
+describe('полный состав 1С перед обновлением сделки', () => {
+  const order = G(71)
+  const good = { Ref_Key: order, LineNumber: '1', Номенклатура_Key: G(10), Количество: 96, Цена: 7.53, Сумма: 665.28, СуммаНДС: 133.06, СуммаСНДС: 798.34, СтавкаНДС_Key: G(90), Отменено: false }
+  const source = (goods: object[], doc: object = { Ref_Key: order, DeletionMark: false, СуммаДокумента: 798.34, DataVersion: 'v1' }) => onec({
+    existing: [doc], extra: { Document_ЗаказКлиента_Товары: goods, Catalog_СтавкиНДС: [{ Ref_Key: G(90), Ставка: 20 }] },
+  }).client
+
+  it('возвращает полный состав с точной суммой и НДС', async () => {
+    expect(await readCompleteOrderLines(source([good]), order, { orderId: 71, dealId: 68408, clientGuid: PARTNER, currency: 'BYN' })).toMatchObject([{ qty: 96, total: 798.34, vatRate: 20 }])
+  })
+
+  it('отклоняет повреждённую строку, отсутствующий налог и удалённый документ', async () => {
+    await expect(readCompleteOrderLines(source([{ ...good, Номенклатура_Key: null }]), order, { orderId: 71, dealId: 68408, clientGuid: PARTNER, currency: 'BYN' })).rejects.toThrow('incomplete')
+    await expect(readCompleteOrderLines(source([good]), order, { orderId: 72, dealId: 68408, clientGuid: PARTNER, currency: 'BYN' })).rejects.toThrow('request or client')
+    await expect(readCompleteOrderLines(source([good]), order, { orderId: 71, dealId: 68408, clientGuid: G(99), currency: 'BYN' })).rejects.toThrow('request or client')
+    await expect(readCompleteOrderLines(source([{ ...good, Количество: 0 }]), order, { orderId: 71, dealId: 68408, clientGuid: PARTNER, currency: 'BYN' })).rejects.toThrow('incomplete')
+    await expect(readCompleteOrderLines(source([{ ...good, СтавкаНДС_Key: null }]), order, { orderId: 71, dealId: 68408, clientGuid: PARTNER, currency: 'BYN' })).rejects.toThrow('incomplete')
+    await expect(readCompleteOrderLines(source([good], { Ref_Key: order, DeletionMark: true }), order, { orderId: 71, dealId: 68408, clientGuid: PARTNER, currency: 'BYN' })).rejects.toThrow('deleted')
+    await expect(readCompleteOrderLines(source([]), order, { orderId: 71, dealId: 68408, clientGuid: PARTNER, currency: 'BYN' })).rejects.toThrow('empty')
+    await expect(readCompleteOrderLines(source([{ ...good, Отменено: true, ПричинаОтмены_Key: '28da17d6-90fb-11ea-9528-00155d008d00' }]), order, { orderId: 71, dealId: 68408, clientGuid: PARTNER, currency: 'BYN' })).rejects.toThrow('cash receipt')
+    await expect(readCompleteOrderLines(source([good], { Ref_Key: order, DeletionMark: false, СуммаДокумента: 1000, DataVersion: 'v1' }), order, { orderId: 71, dealId: 68408, clientGuid: PARTNER, currency: 'BYN' })).rejects.toThrow('document total')
   })
 })

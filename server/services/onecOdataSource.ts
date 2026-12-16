@@ -15,7 +15,7 @@ import type { CatalogPage, ClientsPage, ClientT, ImageFileT, OrderCreated, Order
 import { pageOfSorted, sortSnapshot, stampByVersion, type SortedSnapshot, type VersionMark } from '../utils/odataSnapshot'
 import { OnecError, type ListParams } from './onec'
 import type { ODataClient } from './onecOdata'
-import { createOdataOrder, readOrderStatuses } from './onecOdataOrders'
+import { createOdataOrder, readCompleteOrderLines, readOrderStatuses } from './onecOdataOrders'
 import { readTrips, type TripStats } from './onecOdataTrips'
 import { checkedClients, mapClients, readClientSources, readClientSourcesFor, type ClientStats, emptyClientStats } from './onecOdataClients'
 
@@ -181,6 +181,10 @@ export class OdataOnec {
     return createOdataOrder(this.client, input, { warehouseNames: this.options.warehouseNames ?? [], enabled: this.options.ordersEnabled === true, now: this.options.now?.() })
   }
 
+  /** Прямое чтение перед записью в CRM, без кэшированного снимка статусов. */
+  completeOrderLines(orderGuid: string, expected: { orderId: number, dealId: number, clientGuid: string, currency: string }): Promise<NonNullable<OrderStatusRowT['lines']>> {
+    return readCompleteOrderLines(this.client, orderGuid, expected)
+  }
   /** Статусы заказов ЛК (§2.7): момент — по версии документа. */
   async orderStatus(params: ListParams = {}): Promise<z.infer<typeof OrderStatusPage>> {
     const all = await this.snapshot('orders', async () => {
