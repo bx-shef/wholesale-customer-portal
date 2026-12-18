@@ -131,6 +131,29 @@ describe('восстановление карантина без незавер�
   })
 })
 
+describe('приоритет очереди заказов', () => {
+  it('не застревает на хвосте, совпавшем с активной заявкой', async () => {
+    const db = new DatabaseSync(':memory:')
+    db.exec(`CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE order_request (id INTEGER, deal_id INTEGER, request_id TEXT, onec_order_guid TEXT, client_guid TEXT, company_id INTEGER, currency TEXT, status TEXT, crm_status TEXT)`)
+    const insert = db.prepare('INSERT INTO order_request VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+    for (let i = 1; i <= 6; i++) insert.run(i, i, 'req', `old-${i}`, 'client', 1, 'BYN', 'delivered', 'delivered')
+    insert.run(7, 7, 'req', 'active', 'client', 1, 'BYN', 'sent', 'sent')
+    db.prepare('INSERT INTO app_state VALUES (?, ?, ?)').run('deal-rows-sync-cursor', '6', 'now')
+    const seen: string[] = []
+    const read = async (guid: string) => { seen.push(guid); throw new Error('unavailable') }
+    const api = {} as DealSyncApi
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      await syncDealRowsBatch(db, api, read, () => undefined)
+      await syncDealRowsBatch(db, api, read, () => undefined)
+      expect(seen).toContain('active')
+      expect(seen.some(id => id.startsWith('old-'))).toBe(true)
+    }
+    finally { log.mockRestore(); db.close() }
+  })
+})
+
 describe('очередь синхронизации сделки', () => {
   it('после потери ответа на комментарий не пишет товар и комментарий повторно', async () => {
     const db = new DatabaseSync(':memory:')

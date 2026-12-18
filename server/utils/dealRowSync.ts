@@ -188,13 +188,29 @@ export async function syncDealRowsBatch(
   lookup: (guid: string) => import('../../shared/dealRowsFromOnec').ProductIdentity | undefined,
   applyPortalLines?: (order: { id: number, onecGuid: string, clientGuid: string }, lines: NonNullable<import('../../shared/onec/schemas').OrderStatusRowT['lines']>) => void,
 ): Promise<{ checked: number, changed: number, failed: number, statusEligible: number[], verifiedRows: Record<number, SyncedDealRow[]> }> {
-  const key = 'deal-rows-sync-cursor'
-  const cursor = Number((db.prepare('SELECT value FROM app_state WHERE key = ?').get(key) as { value: string } | undefined)?.value ?? 0)
-  const select = db.prepare(`SELECT id, deal_id AS dealId, request_id AS requestId, onec_order_guid AS onecGuid, client_guid AS clientGuid, company_id AS companyId, currency, status, crm_status AS crmStatus
-    FROM order_request WHERE id > ? AND deal_id IS NOT NULL AND onec_order_guid IS NOT NULL ORDER BY id LIMIT 5`)
-  type Row = { id: number, dealId: number, requestId: string, onecGuid: string, clientGuid: string, companyId: number, currency: string, status: string, crmStatus: string | null }
-  let orders = select.all(cursor) as unknown as Row[]
-  if (!orders.length && cursor > 0) orders = select.all(0) as unknown as Row[]
+  const historyKey = 'deal-rows-sync-cursor'
+  const priorityKey = 'deal-rows-priority-cursor'
+  const readCursor = (key: string) => Number((db.prepare('SELECT value FROM app_state WHERE key = ?').get(key) as { value: string } | undefined)?.value ?? 0)
+  type Row = { id: number, dealId: number, requestId: string, onecGuid: string, clientGuid: string, companyId: number, currency: string, status: string, crmStatus: string | null, cursorKey: string }
+  const columns = `id, deal_id AS dealId, request_id AS requestId, onec_order_guid AS onecGuid, client_guid AS clientGuid, company_id AS companyId, currency, status, crm_status AS crmStatus`
+  const prioritySelect = db.prepare(`SELECT ${columns} FROM order_request WHERE id > ? AND deal_id IS NOT NULL AND onec_order_guid IS NOT NULL
+    AND (status NOT IN ('delivered', 'cancelled') OR crm_status IS NULL OR crm_status <> status) ORDER BY id LIMIT 4`)
+  const historySelect = db.prepare(`SELECT ${columns} FROM order_request WHERE id > ? AND deal_id IS NOT NULL AND onec_order_guid IS NOT NULL ORDER BY id LIMIT 5`)
+  const priorityCursor = readCursor(priorityKey)
+  let priority = prioritySelect.all(priorityCursor) as unknown as Row[]
+  if (!priority.length && priorityCursor > 0) priority = prioritySelect.all(0) as unknown as Row[]
+  const historyCursor = readCursor(historyKey)
+  let history = historySelect.all(historyCursor) as unknown as Row[]
+  if (!history.length && historyCursor > 0) history = historySelect.all(0) as unknown as Row[]
+  const selected = new Set(priority.map(row => row.id))
+  // Приоритет уже обходит совпавший префикс; фон не должен застревать на последней странице.
+  let duplicatePrefix = 0
+  while (duplicatePrefix < history.length && selected.has(history[duplicatePrefix]!.id)) duplicatePrefix++
+  if (duplicatePrefix) db.prepare(`INSERT INTO app_state (key, value, updated_at) VALUES (?, ?, ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`)
+    .run(historyKey, String(history[duplicatePrefix - 1]!.id), new Date().toISOString())
+  history = history.filter(row => !selected.has(row.id)).slice(0, 5 - priority.length)
+  const orders = [...priority.map(row => ({ ...row, cursorKey: priorityKey })), ...history.map(row => ({ ...row, cursorKey: historyKey }))]
   const result: { checked: number, changed: number, failed: number, statusEligible: number[], verifiedRows: Record<number, SyncedDealRow[]> } = { checked: 0, changed: 0, failed: 0, statusEligible: [], verifiedRows: {} }
   for (const order of orders) {
     if (busyOrders.has(order.id)) { result.failed++; result.checked++; continue }
@@ -272,7 +288,7 @@ export async function syncDealRowsBatch(
     finally { busyOrders.delete(order.id) }
     result.checked++
     db.prepare(`INSERT INTO app_state (key, value, updated_at) VALUES (?, ?, ?)
-      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`).run(key, String(order.id), new Date().toISOString())
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`).run(order.cursorKey, String(order.id), new Date().toISOString())
   }
   return result
 }

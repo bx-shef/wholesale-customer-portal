@@ -3,6 +3,26 @@ import type { OrderRequestT, OrderStatusRowT } from '../../shared/onec/schemas'
 import { applyOnecLines, applyOnecStatuses, reportPaymentDue, reportToCrm, syncOrders } from './orderSync'
 import { runFlow, sqliteSyncStore } from './onecSync'
 import { deliverPendingDealCommentsBatch, syncDealRowsBatch } from './dealRowSync'
+import { OnecCashReceiptError, OnecDeletedOrderError } from '../services/onec'
+
+/** До фиксации необратимого статуса подтверждаем ту же версию и состояние документа 1С. */
+export async function validateTerminalSnapshot(
+  row: OrderStatusRowT,
+  order: { id: number, deal_id: number | null, client_guid: string, currency: string },
+  read: NonNullable<ReturnType<typeof useOnec>['completeOrderLines']>,
+): Promise<void> {
+  if (row.status !== 'cancelled' && row.status !== 'delivered') return
+  if (!row.documentVersion || !order.deal_id) throw new Error('Terminal order status has no document version or deal')
+  try {
+    const lines = await read(row.orderGuid, { orderId: order.id, dealId: order.deal_id, clientGuid: order.client_guid, currency: order.currency, status: row.status, documentVersion: row.documentVersion })
+    if (row.status === 'cancelled' && (!lines.length || !lines.every(line => line.cancelled))) throw new Error('Terminal cancellation not confirmed by order lines')
+  }
+  catch (error) {
+    if (error instanceof OnecDeletedOrderError && row.status === 'cancelled') return
+    if (error instanceof OnecCashReceiptError && row.status === 'delivered') return
+    throw error
+  }
+}
 
 let running: Promise<unknown> | undefined
 let commentWorker: Promise<void> | undefined
@@ -39,22 +59,58 @@ export function runOrderSync() {
       key: r => r.orderGuid.toLowerCase(),
       load: p => onec.orderStatus(p),
       consume: async (rows) => {
-        for (const row of onec.completeOrderLines ? rows : []) {
-          const order = deps.orders.findForStatus(row.orderGuid)
-          if (!order || row.statusUncertain || !row.clientGuid || row.clientGuid.toLowerCase() !== order.client_guid.toLowerCase()
-            || ![String(order.id), String(order.deal_id)].includes(row.externalId)) continue
-          if (row.documentVersion) state.prepare(`INSERT INTO app_state (key, value, updated_at) VALUES (?, ?, ?)
-            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`)
-            .run(`deal-rows-status:${order.id}`, JSON.stringify({ status: row.status, version: row.documentVersion }), new Date().toISOString())
-          if (!row.reserveReadComplete || !row.lines) continue
-          const snapshot = row.lines.filter(line => line.reservedQty !== undefined).map(line => ({
-            itemGuid: line.itemGuid, lineNumber: line.lineNumber, qty: line.qty, reservedQty: line.reservedQty,
-          }))
-          state.prepare(`INSERT INTO app_state (key, value, updated_at) VALUES (?, ?, ?)
-            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`)
-            .run(`deal-rows-reserve:${order.id}`, JSON.stringify(snapshot), new Date().toISOString())
+        if (!onec.completeOrderLines) {
+          applied = applyOnecStatuses(rows, deps)
+          return
         }
-        applied = applyOnecStatuses(rows, deps, { suppressLineNote: !!onec.completeOrderLines, skipLineStorage: !!onec.completeOrderLines, requireOwnership: !!onec.completeOrderLines })
+        // Отклонённые терминальные статусы переживают курсор и повторяются отдельно.
+        const pending = state.prepare("SELECT key, value FROM app_state WHERE key LIKE 'terminal-order-pending:%' ORDER BY updated_at, key LIMIT 5").all() as Array<{ key: string, value: string }>
+        const byGuid = new Map<string, OrderStatusRowT>()
+        for (const row of rows) byGuid.set(row.orderGuid.toLowerCase(), row)
+        for (const saved of pending) {
+          const row = JSON.parse(saved.value) as OrderStatusRowT
+          if (!byGuid.has(row.orderGuid.toLowerCase())) byGuid.set(row.orderGuid.toLowerCase(), row)
+        }
+        for (const row of byGuid.values()) {
+          const order = deps.orders.findForStatus(row.orderGuid)
+          if (!order || !row.clientGuid || row.clientGuid.toLowerCase() !== order.client_guid.toLowerCase()
+            || ![String(order.id), String(order.deal_id)].includes(row.externalId)) {
+            // Не удаляем свидетельство: переносим устаревшую связь из активной очереди на проверку.
+            const saved = pending.find(item => (JSON.parse(item.value) as OrderStatusRowT).orderGuid.toLowerCase() === row.orderGuid.toLowerCase())
+            if (saved) {
+              state.prepare(`INSERT INTO app_state (key, value, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`)
+                .run(saved.key.replace('terminal-order-pending:', 'terminal-order-orphan:'), saved.value, new Date().toISOString())
+              state.prepare('DELETE FROM app_state WHERE key = ?').run(saved.key)
+            }
+            continue
+          }
+          const pendingKey = `terminal-order-pending:${order.id}`
+          try {
+            if (row.statusUncertain) throw new Error('Order status is uncertain')
+            // Проверяем непосредственно перед сохранением этого заказа, не всей партии.
+            if (row.status !== order.status) await validateTerminalSnapshot(row, order, (guid, expected) => onec.completeOrderLines!(guid, expected))
+            if (row.documentVersion) state.prepare(`INSERT INTO app_state (key, value, updated_at) VALUES (?, ?, ?)
+              ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`)
+              .run(`deal-rows-status:${order.id}`, JSON.stringify({ status: row.status, version: row.documentVersion }), new Date().toISOString())
+            if (row.reserveReadComplete && row.lines) {
+              const snapshot = row.lines.filter(line => line.reservedQty !== undefined).map(line => ({
+                itemGuid: line.itemGuid, lineNumber: line.lineNumber, qty: line.qty, reservedQty: line.reservedQty,
+              }))
+              state.prepare(`INSERT INTO app_state (key, value, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`)
+                .run(`deal-rows-reserve:${order.id}`, JSON.stringify(snapshot), new Date().toISOString())
+            }
+            applied += applyOnecStatuses([row], deps, { suppressLineNote: true, skipLineStorage: true, requireOwnership: true })
+            state.prepare('DELETE FROM app_state WHERE key = ?').run(pendingKey)
+          }
+          catch (error) {
+            state.prepare(`INSERT INTO app_state (key, value, updated_at) VALUES (?, ?, ?)
+              ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`)
+              .run(pendingKey, JSON.stringify(row), new Date().toISOString())
+            console.error(`[sync:orders] terminal order ${order.id}: ${error instanceof Error ? error.name : 'error'}`)
+          }
+        }
       },
     }, sqliteSyncStore(useDb()))
     let dealSync: { checked: number, changed: number, failed: number } | undefined
@@ -90,7 +146,9 @@ export function runOrderSync() {
       summary.reported += await reportToCrm(deps, () => deps.b24.stages(), eligible, verifiedRows)
       summary.reported += await reportPaymentDue(deps)
     }
-    return { ...summary, statuses: applied, statusRun: run.status, ...(dealSync ? { dealSync } : {}) }
+    const terminalPending = onec.completeOrderLines ? Number((state.prepare("SELECT COUNT(*) AS n FROM app_state WHERE key LIKE 'terminal-order-pending:%'").get() as { n: number }).n) : 0
+    const terminalOrphan = onec.completeOrderLines ? Number((state.prepare("SELECT COUNT(*) AS n FROM app_state WHERE key LIKE 'terminal-order-orphan:%'").get() as { n: number }).n) : 0
+    return { ...summary, statuses: applied, statusRun: run.status, ...(onec.completeOrderLines ? { terminalPending, terminalOrphan } : {}), ...(dealSync ? { dealSync } : {}) }
     }
     finally { wakeCommentWorker(useDb(), deps.b24) }
   })().finally(() => {

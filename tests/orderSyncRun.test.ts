@@ -1,5 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { runOrderSync } from '../server/utils/orderSyncRun'
+import { DatabaseSync } from 'node:sqlite'
+import { runOrderSync, validateTerminalSnapshot } from '../server/utils/orderSyncRun'
+import { OnecCashReceiptError, OnecDeletedOrderError } from '../server/services/onec'
+import type { OrderStatusRowT } from '../shared/onec/schemas'
 
 const mocks = vi.hoisted(() => ({
   applyOnecStatuses: vi.fn(),
@@ -42,6 +45,44 @@ describe('запуск обмена заказов', () => {
   })
 
   afterEach(() => vi.unstubAllGlobals())
+
+  it('сохраняет ошибочную отмену для повтора и применяет другую заявку', async () => {
+    const db = new DatabaseSync(':memory:')
+    db.exec('CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)')
+    const orders = {
+      bad: { id: 1, deal_id: 22, client_guid: 'client', currency: 'BYN', status: 'sent' },
+      good: { id: 2, deal_id: 23, client_guid: 'client', currency: 'BYN', status: 'sent' },
+    }
+    vi.stubGlobal('useDb', () => db)
+    vi.stubGlobal('useOrderStore', () => ({ findForStatus: (guid: keyof typeof orders) => orders[guid] }))
+    vi.stubGlobal('useOnec', () => ({ completeOrderLines: vi.fn(async (guid: string) => {
+      if (guid === 'bad') throw new Error('stale document version')
+      return [{ cancelled: true }]
+    }) }))
+    mocks.applyOnecStatuses.mockReturnValue(1)
+    mocks.runFlow.mockImplementation(async flow => {
+      await flow.consume([
+        { orderGuid: 'bad', clientGuid: 'client', externalId: '1', status: 'cancelled', documentVersion: 'v1' },
+        { orderGuid: 'good', clientGuid: 'client', externalId: '2', status: 'cancelled', documentVersion: 'v2' },
+      ])
+      return { status: 'done' }
+    })
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      await runOrderSync()
+      expect(mocks.applyOnecStatuses).toHaveBeenCalledOnce()
+      expect(mocks.applyOnecStatuses.mock.calls[0]![0]).toEqual([expect.objectContaining({ orderGuid: 'good' })])
+      expect(db.prepare('SELECT key FROM app_state WHERE key = ?').get('terminal-order-pending:1')).toBeTruthy()
+      expect(db.prepare('SELECT key FROM app_state WHERE key = ?').get('terminal-order-pending:2')).toBeUndefined()
+      mocks.applyOnecStatuses.mockClear()
+      vi.stubGlobal('useOnec', () => ({ completeOrderLines: vi.fn().mockResolvedValue([{ cancelled: true }]) }))
+      mocks.runFlow.mockImplementation(async flow => { await flow.consume([]); return { status: 'done' } })
+      await runOrderSync()
+      expect(mocks.applyOnecStatuses.mock.calls[0]![0]).toEqual([expect.objectContaining({ orderGuid: 'bad' })])
+      expect(db.prepare('SELECT key FROM app_state WHERE key = ?').get('terminal-order-pending:1')).toBeUndefined()
+    }
+    finally { log.mockRestore(); db.close() }
+  })
 
   it('передаёт новую дату сразу после чтения 1С, даже если статус не изменился', async () => {
     mocks.applyOnecStatuses.mockReturnValue(0)
@@ -104,5 +145,25 @@ describe('запуск обмена заказов', () => {
     mocks.runFlow.mockResolvedValue({ status: 'done' })
     mocks.reportPaymentDue.mockRejectedValue(new Error('queue unavailable'))
     await expect(runOrderSync()).rejects.toThrow('queue unavailable')
+  })
+})
+
+describe('подтверждение необратимого статуса заказа', () => {
+  const order = { id: 1, deal_id: 22, client_guid: 'client', currency: 'BYN' }
+  const row = { orderGuid: 'order', status: 'cancelled', documentVersion: 'v1' } as OrderStatusRowT
+  it('не принимает устаревшую или отсутствующую версию документа', async () => {
+    const read = vi.fn().mockRejectedValue(new Error('stale document version'))
+    await expect(validateTerminalSnapshot(row, order, read)).rejects.toThrow('stale document version')
+    expect(read).toHaveBeenCalledWith('order', expect.objectContaining({ documentVersion: 'v1', status: 'cancelled' }))
+    await expect(validateTerminalSnapshot({ ...row, documentVersion: undefined }, order, read)).rejects.toThrow('no document version')
+  })
+  it('не подтверждает отмену, если хотя бы один товар ещё активен', async () => {
+    const read = vi.fn().mockResolvedValue([{ cancelled: true }, { cancelled: false }])
+    await expect(validateTerminalSnapshot(row, order, read)).rejects.toThrow('cancellation not confirmed')
+  })
+  it('принимает подтверждённое удаление только для отмены, чек — только для выдачи', async () => {
+    await expect(validateTerminalSnapshot(row, order, vi.fn().mockRejectedValue(new OnecDeletedOrderError()))).resolves.toBeUndefined()
+    await expect(validateTerminalSnapshot({ ...row, status: 'delivered' }, order, vi.fn().mockRejectedValue(new OnecDeletedOrderError()))).rejects.toBeInstanceOf(OnecDeletedOrderError)
+    await expect(validateTerminalSnapshot({ ...row, status: 'delivered' }, order, vi.fn().mockRejectedValue(new OnecCashReceiptError([])))).resolves.toBeUndefined()
   })
 })
