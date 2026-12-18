@@ -24,6 +24,29 @@ describe('защита сделок по решению владельца', () 
   })
 })
 
+describe('единицы измерения сделки', () => {
+  it('передаёт код из справочника и не угадывает неоднозначную единицу', async () => {
+    const api = createB24Orders(async (method) => {
+      if (method === 'crm.measure.list') return [
+        { ID: '1', CODE: '796', SYMBOL_RUS: 'шт', MEASURE_TITLE: 'Штука' },
+        { ID: '2', CODE: '736', SYMBOL_RUS: 'рул', MEASURE_TITLE: 'рул' },
+        { ID: '3', CODE: '112', SYMBOL_RUS: 'л.', MEASURE_TITLE: 'Литр' },
+        { ID: '4', CODE: '625', SYMBOL_RUS: 'л.', MEASURE_TITLE: 'л.' },
+      ]
+      throw new Error(method)
+    })
+    const units = await api.prepareDealRowsForSync([{ ...rows[0]!, MEASURE_NAME: 'рул' }, { ...rows[0]!, MEASURE_NAME: 'Штука' }])
+    expect(units.map(row => row.MEASURE_CODE)).toEqual([736, 796])
+    expect(units.map(row => row.MEASURE_NAME)).toEqual(['рул', 'шт'])
+    const litre = await api.prepareDealRowsForSync([{ ...rows[0]!, MEASURE_NAME: 'Литр' }])
+    expect(litre[0]).toMatchObject({ MEASURE_CODE: 112, MEASURE_NAME: 'л.' })
+    expect(await api.prepareDealRowsForSync(litre)).toEqual(litre)
+    expect((await api.prepareDealRowsForSync([{ ...rows[0]!, MEASURE_NAME: 'шт', MEASURE_CODE: 736 }]))[0]!.MEASURE_CODE).toBe(736)
+    await expect(api.prepareDealRowsForSync([{ ...rows[0]!, MEASURE_NAME: 'л.' }])).rejects.toThrow('ambiguous')
+    await expect(api.prepareDealRowsForSync([{ ...rows[0]!, MEASURE_NAME: 'неизвестно' }])).rejects.toThrow('missing')
+  })
+})
+
 describe('сохранение товарных строк сделки', () => {
   it('проверяет привязку, итог и повтор после потерянного ответа', async () => {
     let stored: SyncedDealRow[] = []

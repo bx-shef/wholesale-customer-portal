@@ -62,3 +62,7 @@
 `placement.bind` (вкладка `CRM_COMPANY_DETAIL_TAB`) и `event.bind` требуют контекста приложения:
 документация `placement.bind` прямо называет ошибку `WRONG_AUTH_TYPE … Application context
 required`. Вкладку ставит страница установки локального приложения `/b24/install` (`docs/DEPLOY_BITRIXVM.md`).
+
+### `crm.measure.list`
+
+✅ Проверено в ALGENA: доступно приложению с правом `crm`, возвращает `CODE`, `MEASURE_TITLE` и `SYMBOL_RUS`; применяется для подбора кода единицы перед записью товарных строк. При неоднозначности запись откладывается. Предпочтительный `catalog.measure.list` требует отсутствующее у приложения право `catalog`. Документация: [crm.measure.list](https://apidocs.bitrix24.ru/api-reference/crm/outdated/measure/crm-measure-list.html).

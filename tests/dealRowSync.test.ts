@@ -99,6 +99,70 @@ describe('восстановление после неподтверждённо
   })
 })
 
+describe('сохранённый код единицы', () => {
+  it('не подтверждает старую операцию по новому коду справочника', async () => {
+    const db = new DatabaseSync(':memory:')
+    db.exec('CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)')
+    const old = desired.map(row => ({ ...row, MEASURE_CODE: 736 }))
+    db.prepare('INSERT INTO app_state VALUES (?, ?, ?)').run('deal-rows-sync:30', JSON.stringify({ marker: 'old', text: 'old', rows: old }), 'now')
+    const sent = vi.fn()
+    const api: DealSyncApi = {
+      prepareDealRowsForSync: async rows => rows.map(row => row.MEASURE_CODE ? row : { ...row, MEASURE_CODE: 796 }),
+      dealRowsForSync: async () => desired.map(row => ({ ...row, MEASURE_CODE: 796 })),
+      dealAmountForSync: async () => 24,
+      dealAutoAmountForSync: async () => true,
+      dealRowsWriteSafe: async () => true,
+      syncDealRows: async () => 'changed',
+      hasDealSyncComment: async () => false,
+      commentDealSync: sent,
+    }
+    const order = { id: 30, dealId: 12, requestId: 'request', companyId: 1, currency: 'BYN' }
+    await deliverConfirmedComment(db, api, order)
+    expect(sent).not.toHaveBeenCalled()
+    await expect(reconcileDeal(db, api, order, desired)).rejects.toThrow('Previous CRM write was not confirmed')
+    expect(db.prepare("SELECT key FROM app_state WHERE key='deal-rows-sync:30'").get()).toBeTruthy()
+    db.close()
+  })
+})
+
+describe('повтор старой операции без кода единицы', () => {
+  it('не подтверждает неверный код и не снимает карантин', async () => {
+    const db = new DatabaseSync(':memory:')
+    db.exec(`CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE order_request (id INTEGER, deal_id INTEGER, request_id TEXT, onec_order_guid TEXT, client_guid TEXT, company_id INTEGER, currency TEXT, status TEXT, crm_status TEXT);
+      INSERT INTO order_request VALUES (30, 12, 'request', 'guid', 'client', 1, 'BYN', 'new', 'new')`)
+    const save = db.prepare('INSERT INTO app_state VALUES (?, ?, ?)')
+    save.run('deal-rows-sync:30', JSON.stringify({ marker: 'old', text: 'old', rows: desired }), 'now')
+    save.run('deal-rows-sync-blocked:30', 'mismatch', 'now')
+    const sent = vi.fn()
+    const write = vi.fn(async () => 'changed' as const)
+    const api: DealSyncApi = {
+      prepareDealRowsForSync: async rows => rows.map(row => ({ ...row, MEASURE_CODE: 796 })),
+      dealRowsForSync: async () => desired.map(row => ({ ...row, MEASURE_CODE: 736 })),
+      dealAmountForSync: async () => 24,
+      dealAutoAmountForSync: async () => true,
+      dealRowsWriteSafe: async () => true,
+      syncDealRows: write,
+      hasDealSyncComment: async () => false,
+      commentDealSync: sent,
+    }
+    const read = async () => [{ itemGuid: 'item', qty: 2, price: 10, total: 24, netTotal: 20, vatAmount: 4, vatRate: 20, cancelled: false }]
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const order = { id: 30, dealId: 12, requestId: 'request', companyId: 1, currency: 'BYN' }
+      await deliverConfirmedComment(db, api, order)
+      expect(sent).not.toHaveBeenCalled()
+      expect(db.prepare("SELECT key FROM app_state WHERE key='deal-rows-sync:30'").get()).toBeTruthy()
+      const result = await syncDealRowsBatch(db, api, read, () => ({ name: 'Товар', sku: '', unit: 'шт' }))
+      expect(result.failed).toBe(1)
+      expect(result.statusEligible).toEqual([])
+      expect(db.prepare("SELECT key FROM app_state WHERE key='deal-rows-sync-blocked:30'").get()).toBeTruthy()
+      expect(write).not.toHaveBeenCalled()
+    }
+    finally { log.mockRestore(); db.close() }
+  })
+})
+
 describe('восстановление карантина без незавершённой операции', () => {
   it('оставляет ЛК без изменений до совпадения 1С и CRM и автоматической суммы', async () => {
     const db = new DatabaseSync(':memory:')
@@ -227,6 +291,7 @@ describe('потерянный ответ на запись в реальную 
     let lost = true
     const comments: string[] = []
     const api = createB24Orders(async (method, params) => {
+      if (method === 'crm.measure.list') return [{ ID: '1', CODE: '796', SYMBOL_RUS: 'шт' }]
       if (method === 'crm.item.get') return { item: { originatorId: DEAL_ORIGINATOR, originId: 'request', companyId: 1, currencyId: 'BYN', isManualOpportunity: 'N', stageSemanticId: 'P', opportunity: stored.reduce((sum, row) => sum + row.PRICE * row.QUANTITY, 0) } }
       if (method === 'crm.deal.productrows.get') return stored
       if (method === 'crm.deal.productrows.set') { stored = params.rows as SyncedDealRow[]; writes++; if (lost) { lost = false; throw new Error('lost') }; return true }

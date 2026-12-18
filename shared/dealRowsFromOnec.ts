@@ -14,6 +14,7 @@ export interface SyncedDealRow {
   PRICE_NETTO: number
   QUANTITY: number
   MEASURE_NAME: string
+  MEASURE_CODE?: number
   TAX_RATE: number
   TAX_INCLUDED: 'N'
   SORT: number
@@ -64,6 +65,7 @@ export function sameDealRows(expected: SyncedDealRow[], actual: Array<{
   PRODUCT_NAME?: string
   PRODUCT_ID?: number | string
   MEASURE_NAME?: string
+  MEASURE_CODE?: number | string
   QUANTITY?: number | string
   PRICE?: number | string
   TAX_RATE?: number | string | null
@@ -74,7 +76,7 @@ export function sameDealRows(expected: SyncedDealRow[], actual: Array<{
   if (!Array.isArray(actual) || expected.length !== actual.length) return false
   return expected.every((row, index) => {
     const got = actual[index]
-    if (!got || got.PRODUCT_NAME !== row.PRODUCT_NAME || got.MEASURE_NAME !== row.MEASURE_NAME) return false
+    if (!got || got.PRODUCT_NAME !== row.PRODUCT_NAME || got.MEASURE_NAME !== row.MEASURE_NAME || (row.MEASURE_CODE !== undefined && Number(got.MEASURE_CODE) !== row.MEASURE_CODE)) return false
     const numeric = [got.PRODUCT_ID, got.QUANTITY, got.PRICE, got.TAX_RATE, got.PRICE_NETTO, got.PRICE_EXCLUSIVE]
     if (numeric.some(value => (typeof value !== 'number' && typeof value !== 'string') || (typeof value === 'string' && value.trim() === '') || !Number.isFinite(Number(value)))) return false
     if (Number(got.PRODUCT_ID) !== row.PRODUCT_ID) return false
