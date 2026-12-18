@@ -18,7 +18,7 @@ import { OrderCreated, OrderRequest, type OrderStatusRowT, type OrderStatusT } f
 import type { z } from 'zod'
 import { OnecCashReceiptError, OnecDeletedOrderError, OnecError } from './onec'
 import { lineAmounts, sumMoney } from '../../shared/vat'
-import { assertGuid, currencyCode, EMPTY_REF, ONEC_TZ, orFilters, type ODataClient } from './onecOdata'
+import { assertGuid, currencyCode, EMPTY_REF, ODATA_MAX_PAGES, ODATA_PAGE, ONEC_TZ, orFilters, type ODataClient } from './onecOdata'
 import { addressGuid, agreementActive, listAll, type ContactRow } from './onecOdataClients'
 
 export const ORDER_SET = 'Document_ЗаказКлиента'
@@ -938,6 +938,17 @@ export async function readOrderStates(client: ODataClient, orders: string[]): Pr
   return out
 }
 
+/** Читаем до пустой страницы: сервер 1С может вернуть меньше запрошенного лимита. */
+async function readAllShipping<T>(client: ODataClient, set: string, query: Record<string, string>, orderby = 'Ref_Key'): Promise<T[]> {
+  const out: T[] = []
+  for (let page = 0; page < ODATA_MAX_PAGES; page++) {
+    const rows = await client.list<T>(set, { ...query, $orderby: orderby, $top: ODATA_PAGE, $skip: out.length }, undefined, true)
+    if (!rows.length) return out
+    out.push(...rows)
+  }
+  throw new OnecError('contract', `1C OData ${set}: shipping pagination did not finish`)
+}
+
 /** Итог цепочки заказ → расходный ордер → задание на перевозку. */
 export interface Shipping { confirmed: Set<string>, trips: Map<string, OrderTrip> }
 
@@ -965,7 +976,7 @@ export async function readShipping(client: ODataClient, orders: string[], confir
   // 1. Расходные ордера по заказу — строки «Товары по распоряжениям».
   const issueOf = new Map<string, Set<string>>()
   for (const $filter of orFilters(orders.map(g => `Распоряжение eq ${orderRef(g)}`))) {
-    const rows = await listAll<{ Ref_Key: string, Распоряжение?: string }>(client, 'Document_РасходныйОрдерНаТовары_ТоварыПоРаспоряжениям', { $select: 'Ref_Key,LineNumber,Распоряжение', $filter }, 'Ref_Key,LineNumber')
+    const rows = await readAllShipping<{ Ref_Key: string, Распоряжение?: string }>(client, 'Document_РасходныйОрдерНаТовары_ТоварыПоРаспоряжениям', { $select: 'Ref_Key,LineNumber,Распоряжение', $filter }, 'Ref_Key,LineNumber')
     for (const r of rows) {
       const g = (r.Распоряжение ?? '').toLowerCase()
       if (!issueOf.has(g)) issueOf.set(g, new Set())
@@ -978,7 +989,7 @@ export async function readShipping(client: ODataClient, orders: string[], confir
   const tripOfIssue = new Map<string, { trip: string, ready: boolean }>()
   const deletedIssues = new Set<string>()
   for (const $filter of orFilters(issues.map(g => `Ref_Key eq guid'${assertGuid(g)}'`))) {
-    const rows = await listAll<{ Ref_Key: string, Статус?: string, Posted?: boolean, DeletionMark?: boolean, ЗаданиеНаПеревозку_Key?: string }>(client, 'Document_РасходныйОрдерНаТовары', { $select: 'Ref_Key,Статус,Posted,DeletionMark,ЗаданиеНаПеревозку_Key', $filter })
+    const rows = await readAllShipping<{ Ref_Key: string, Статус?: string, Posted?: boolean, DeletionMark?: boolean, ЗаданиеНаПеревозку_Key?: string }>(client, 'Document_РасходныйОрдерНаТовары', { $select: 'Ref_Key,Статус,Posted,DeletionMark,ЗаданиеНаПеревозку_Key', $filter })
     for (const r of rows) {
       const trip = (r.ЗаданиеНаПеревозку_Key ?? '').toLowerCase()
       if (r.DeletionMark) deletedIssues.add(r.Ref_Key.toLowerCase())
@@ -991,7 +1002,7 @@ export async function readShipping(client: ODataClient, orders: string[], confir
   const tripState = new Map<string, { status: 'delivered' | 'shipped' | 'other', date: string | null }>()
   const deletedTrips = new Set<string>()
   for (const $filter of orFilters(tripIds.map(g => `Ref_Key eq guid'${assertGuid(g)}'`))) {
-    const rows = await listAll<{ Ref_Key: string, Статус?: string, Date?: string, DeletionMark?: boolean }>(client, 'Document_ЗаданиеНаПеревозку', { $select: 'Ref_Key,Статус,Date,DeletionMark', $filter })
+    const rows = await readAllShipping<{ Ref_Key: string, Статус?: string, Date?: string, DeletionMark?: boolean }>(client, 'Document_ЗаданиеНаПеревозку', { $select: 'Ref_Key,Статус,Date,DeletionMark', $filter })
     for (const r of rows) {
       if (r.DeletionMark) { deletedTrips.add(r.Ref_Key.toLowerCase()); continue }
       const st = (r.Статус ?? '').trim()

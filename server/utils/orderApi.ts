@@ -51,8 +51,13 @@ function recordClientFailure(e: Error) {
 
 export function useB24Orders(): B24Orders {
   // Кэш стадий и полей — на портал: переустановка на другой портал начинает с чистого листа.
-  const url = loadAppAuth(useDb())?.memberId ?? ''
-  if (b24?.url !== url) b24 = { url, api: createB24Orders((m, p) => useB24Call()(m, p)) }
+  const protectedConfig = process.env.CRM_PROTECTED_DEAL_IDS?.trim() ?? ''
+  const url = `${loadAppAuth(useDb())?.memberId ?? ''}|${protectedConfig}`
+  const protectedDealIds = new Set(protectedConfig.split(',').map(value => value.trim()).filter(Boolean).map((value) => {
+    if (!/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(Number(value))) throw new Error('Invalid CRM_PROTECTED_DEAL_IDS')
+    return Number(value)
+  }))
+  if (b24?.url !== url) b24 = { url, api: createB24Orders((m, p) => useB24Call()(m, p), { protectedDealIds }) }
   return b24.api
 }
 

@@ -4,6 +4,26 @@ import type { SyncedDealRow } from '../shared/dealRowsFromOnec'
 
 const rows: SyncedDealRow[] = [{ PRODUCT_ID: 0, PRODUCT_NAME: 'Товар', PRICE: 798.34 / 96, PRICE_EXCLUSIVE: 665.28 / 96, PRICE_NETTO: 665.28 / 96, QUANTITY: 96, MEASURE_NAME: 'шт', TAX_RATE: 20, TAX_INCLUDED: 'N', SORT: 10 }]
 
+describe('защита сделок по решению владельца', () => {
+  it('не отправляет строки и комментарии защищённой сделке', async () => {
+    const calls: string[] = []
+    const api = createB24Orders(async (method) => {
+      calls.push(method)
+      if (method === 'crm.item.get') return { item: { originatorId: DEAL_ORIGINATOR, originId: 'req', companyId: 1, currencyId: 'BYN', isManualOpportunity: 'N', stageSemanticId: 'P', opportunity: 0 } }
+      if (method === 'crm.deal.productrows.get') return []
+      if (method === 'crm.deal.productrows.set' || method === 'crm.timeline.comment.add') return true
+      throw new Error(method)
+    }, { protectedDealIds: new Set([68408]) })
+    expect(await api.dealStage(68408)).toBeNull()
+    expect(await api.dealRowsForSync(68408, 'req', { companyId: 1, currency: 'BYN' })).toBeNull()
+    expect(await api.syncDealRows(68408, 'req', rows, { companyId: 1, currency: 'BYN' })).toBe('skip')
+    expect(await api.setPaymentDue(68408, '2027-01-15', 'req', { companyId: 1, currency: 'BYN' })).toBe('skip')
+    await expect(api.comment(68408, 'test')).rejects.toThrow('protected from changes')
+    expect(calls).not.toContain('crm.deal.productrows.set')
+    expect(calls).not.toContain('crm.timeline.comment.add')
+  })
+})
+
 describe('сохранение товарных строк сделки', () => {
   it('проверяет привязку, итог и повтор после потерянного ответа', async () => {
     let stored: SyncedDealRow[] = []

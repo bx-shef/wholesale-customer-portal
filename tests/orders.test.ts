@@ -406,6 +406,13 @@ describe('сделка в CRM', () => {
     ufCrm_1639068391752: { title: 'Дата последнего платежа', type: 'date' },
   }
 
+  it('не занимает защищённую сделку для новой заявки', async () => {
+    const f = fake([], [openDeal(60, 2, 'C2:NEW')])
+    expect(await createB24Orders(f.call, { protectedDealIds: new Set([60]) }).createDeal(deal)).toBe(77)
+    expect(f.calls.some(c => c.method === 'crm.item.update' && c.params.id === 60)).toBe(false)
+    expect(f.calls.some(c => c.method === 'crm.deal.productrows.set' && c.params.id === 60)).toBe(false)
+  })
+
   it('сделка выдачи ключа: первая заявка занимает её, а не заводит вторую (компания 5794, 08.12)', async () => {
     const f = fake([], [openDeal(60, 2, 'C2:NEW', DEAL_ORIGINATOR, '0.00', 'access-7')], { items: { 60: { originatorId: DEAL_ORIGINATOR, originId: 'access-7', opportunity: 0, companyId: 7, stageId: 'C2:NEW' } } })
     expect(await createB24Orders(f.call).createDeal(deal)).toBe(60)
@@ -448,6 +455,10 @@ describe('сделка в CRM', () => {
     expect(await relinkedOrders.setPaymentDue(40, '2026-12-21', 'original-request')).toBe('skip')
     await relinkedOrders.moveDeal(40, 'C2:NEED', { paymentDue: '2026-12-21', expectedOriginId: 'original-request' })
     expect(relinked.calls.some(c => c.method === 'crm.item.update')).toBe(false)
+    const otherCompany = fake([], [], { items: { 40: { originatorId: DEAL_ORIGINATOR, originId: 'original-request', companyId: 8, currencyId: 'BYN' } } })
+    expect(await createB24Orders(otherCompany.call).setPaymentDue(40, '2026-12-21', 'original-request', { companyId: 7, currency: 'BYN' })).toBe('skip')
+    expect(otherCompany.calls.some(c => c.method === 'crm.item.update')).toBe(false)
+
     expect(h.calls.some(x => x.method === 'crm.item.update')).toBe(false)
     // Два поля с одним названием или сбой чтения полей — стадия уходит без них.
     const dup = fake([], [], { fields: { ...DEAL_FIELDS, ufCrm_2: DEAL_FIELDS.ufCrm_1624691505618 } })

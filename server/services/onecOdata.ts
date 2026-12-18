@@ -221,19 +221,19 @@ export class ODataClient {
   }
 
   /** Строки набора: `value` из ответа 1С. */
-  list<T>(set: string, query: Record<string, string | number>, maxBytes?: number): Promise<T[]> {
-    return this.listPath(encodeURIComponent(set), set, query, maxBytes)
+  list<T>(set: string, query: Record<string, string | number>, maxBytes?: number, rejectContinuation = false): Promise<T[]> {
+    return this.listPath(encodeURIComponent(set), set, query, maxBytes, rejectContinuation)
   }
 
   /**
    * Строки по готовому пути: набор с функцией 1С (`…/SliceLast()`, `…/Balance(…)`).
    * `path` уже закодирован, `label` — для текста ошибки.
    */
-  async listPath<T>(path: string, label: string, query: Record<string, string | number>, maxBytes = ODATA_MAX_RESPONSE): Promise<T[]> {
+  async listPath<T>(path: string, label: string, query: Record<string, string | number>, maxBytes = ODATA_MAX_RESPONSE, rejectContinuation = false): Promise<T[]> {
     const started = Date.now()
     const what = `${label}${query.$top !== undefined ? ` [$top=${query.$top}${query.$skip ? `, $skip=${query.$skip}` : ''}]` : ''}`
     try {
-      const rows = await this.listPathRaw<T>(path, label, query, maxBytes)
+      const rows = await this.listPathRaw<T>(path, label, query, maxBytes, rejectContinuation)
       this.options.onRequest?.({ label: what, ms: Date.now() - started, rows: rows.length })
       return rows
     }
@@ -243,7 +243,7 @@ export class ODataClient {
     }
   }
 
-  private async listPathRaw<T>(path: string, label: string, query: Record<string, string | number>, maxBytes: number): Promise<T[]> {
+  private async listPathRaw<T>(path: string, label: string, query: Record<string, string | number>, maxBytes: number, rejectContinuation: boolean): Promise<T[]> {
     const set = label
     const qs = Object.entries({ ...query, $format: 'json' })
       .map(([k, v]) => `${k}=${encodeURIComponent(String(v))}`).join('&')
@@ -268,14 +268,15 @@ export class ODataClient {
     if (Number(res.headers.get('content-length') ?? 0) > maxBytes) throw tooBig()
     const text = await readBodyLimited(res, maxBytes)
     if (text === null) throw tooBig()
-    let body: { value?: unknown } | null
+    let body: { value?: unknown, 'odata.nextLink'?: unknown, '@odata.nextLink'?: unknown, '__next'?: unknown } | null
     try {
-      body = JSON.parse(text) as { value?: unknown }
+      body = JSON.parse(text) as NonNullable<typeof body>
     }
     catch {
       body = null
     }
     if (!body || !Array.isArray(body.value)) throw new OnecError('contract', `1C OData ${set}: no "value" array`, res.status)
+    if (rejectContinuation && (body['odata.nextLink'] || body['@odata.nextLink'] || body.__next)) throw new OnecError('contract', `1C OData ${set}: unsupported server continuation`, res.status)
     return body.value as T[]
   }
 

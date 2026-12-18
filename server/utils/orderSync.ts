@@ -303,8 +303,8 @@ export async function reportToCrm(deps: Pick<OrderSyncDeps, 'orders' | 'b24' | '
         const paymentDue = (status === 'shipped' || status === 'delivered') && row.payment_due
         await deps.b24.moveDeal(row.deal_id!, target.id, {
           cancelledIn1C: status === 'cancelled' && target.semantics === 'failure',
-          ...(paymentDue ? { paymentDue, expectedOriginId: row.request_id } : {}),
-          ...(eligible ? { expectedOriginId: row.request_id, expectedCompanyId: row.company_id, expectedCurrency: row.currency, expectedStageId: stageId! } : {}),
+          ...(paymentDue ? { paymentDue } : {}),
+          expectedOriginId: row.request_id, expectedCompanyId: row.company_id, expectedCurrency: row.currency, expectedStageId: stageId!,
         })
       }
       const number = neutralizeBb(row.onec_number ?? '')
@@ -317,7 +317,7 @@ export async function reportToCrm(deps: Pick<OrderSyncDeps, 'orders' | 'b24' | '
         const marker = `статус ЛК ${createHash('sha256').update(`${row.id}:${row.status}`).digest('hex').slice(0, 20)}`
         if (!await deps.b24.hasDealSyncComment(row.deal_id!, marker)) await deps.b24.commentDealSync(row.deal_id!, row.request_id, expected, `${text} ${marker}`)
       }
-      else await deps.b24.comment(row.deal_id!, text)
+      else await deps.b24.commentDealSync(row.deal_id!, row.request_id, expected, text)
       deps.orders.crmReported(row.id, status)
       reported++
     }
@@ -337,14 +337,15 @@ export async function reportPaymentDue(deps: Pick<OrderSyncDeps, 'orders' | 'b24
   for (const row of deps.orders.paymentDueBehind()) {
     try {
       // Поля нет — повторим, когда администратор его заведёт; сделка не наша или удалена — больше не пишем.
-      const res = await deps.b24.setPaymentDue(row.deal_id!, row.payment_due!, row.request_id)
-      if (res === 'nofield') continue
+      const res = await deps.b24.setPaymentDue(row.deal_id!, row.payment_due!, row.request_id, { companyId: row.company_id, currency: row.currency })
+      if (res !== 'written') continue
       deps.orders.paymentDueReported(row.id, row.payment_due!)
       if (res === 'written') n++
     }
     catch (e) {
       console.error(`[orders:sync] payment date ${row.id}: ${errKind(e)}`)
     }
+    finally { deps.orders.paymentDueAttempted(row.id) }
   }
   return n
 }

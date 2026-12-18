@@ -31,7 +31,10 @@ function onec(over: { existing?: object[], agreementPartner?: string, agreementS
       Catalog_Номенклатура: (over.items ?? [G(10)]).map(g => ({ Ref_Key: g, СтавкаНДС_Key: G(90) })),
       ...over.extra,
     }
-    return Response.json({ value: data[set] ?? [] })
+    const all = data[set] ?? []
+    const skip = Number(/[?&]\$skip=(\d+)/.exec(url)?.[1] ?? 0)
+    const top = Number(/[?&]\$top=(\d+)/.exec(url)?.[1] ?? all.length)
+    return Response.json({ value: all.slice(skip, skip + top) })
   }
   return { calls, client: new ODataClient({ baseUrl: 'https://x/b/odata/standard.odata', auth: { kind: 'bearer', token: 't' }, fetch }) }
 }
@@ -348,7 +351,7 @@ describe('«точно приедет»: четыре статуса (решен
     expect(rows[0]!.row.deliveryConfirmed).toBe(false)
     // Задание «Закрыто» — доставлено и без регистра; цепочка прочитана один раз.
     expect(rows[0]!.row.status).toBe('delivered')
-    expect(t.calls.filter(c => c.url.includes('ЗаданиеНаПеревозку?'))).toHaveLength(1)
+    expect(t.calls.filter(c => c.url.includes('ЗаданиеНаПеревозку?'))).toHaveLength(2)
   })
 })
 
@@ -399,9 +402,15 @@ describe('статусы по 1С: задание на перевозку и о�
       Document_РасходныйОрдерНаТовары: [{ Ref_Key: G(80), Posted: true, ЗаданиеНаПеревозку_Key: G(81) }, { Ref_Key: G(82), Posted: true, ЗаданиеНаПеревозку_Key: G(83) }],
       Document_ЗаданиеНаПеревозку: [{ Ref_Key: G(81), Статус: 'Закрыто' }, { Ref_Key: G(83), Статус: 'Отправлено' }],
     }
-    const client = { list: async (set: string, query: Record<string, string>) => (sets[set] ?? []).slice(Number(query.$skip ?? 0), Number(query.$skip ?? 0) + Number(query.$top ?? ODATA_PAGE)) } as unknown as ODataClient
+    const client = { list: async (set: string, query: Record<string, string>) => (sets[set] ?? []).slice(Number(query.$skip ?? 0), Number(query.$skip ?? 0) + Math.min(Number(query.$top ?? ODATA_PAGE), 1000)) } as unknown as ODataClient
     const result = await readShipping(client, [order], new Set([order]))
     expect(result.trips.get(order)?.status).toBe('shipped')
+  })
+
+  it('отклоняет неподдерживаемое серверное продолжение вместо неполного статуса', async () => {
+    const fetch: typeof globalThis.fetch = async () => Response.json({ value: [{ Ref_Key: G(80), Распоряжение: G(77) }], 'odata.nextLink': 'next' })
+    const client = new ODataClient({ baseUrl: 'https://x/odata', auth: { kind: 'bearer', token: 't' }, fetch })
+    await expect(readShipping(client, [G(77)], new Set())).rejects.toThrow('unsupported server continuation')
   })
 
   it('не считает заказ доставленным при недостающем звене второго перемещения', async () => {

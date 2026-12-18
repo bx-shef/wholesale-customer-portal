@@ -59,9 +59,21 @@ export const FUNNEL_TTL_MS = 10 * 60_000
 export interface B24OrdersOptions {
   /** Часы для кэша, в тестах — подделка. */
   now?: () => number
+  /** Сделки, которые по решению владельца нельзя изменять. */
+  protectedDealIds?: ReadonlySet<number>
 }
 
-export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
+export function createB24Orders(rawCall: B24Call, opts: B24OrdersOptions = {}) {
+  const call: B24Call = async (method, params) => {
+    const fields = params.fields && typeof params.fields === 'object' ? params.fields as Record<string, unknown> : {}
+    let dealId = 0
+    if (method === 'crm.item.update' && Number(params.entityTypeId) === 2) dealId = Number(params.id)
+    if (method === 'crm.deal.productrows.set') dealId = Number(params.id)
+    if (method === 'crm.timeline.comment.add' && String(fields.ENTITY_TYPE ?? '').toLowerCase() === 'deal') dealId = Number(fields.ENTITY_ID)
+    if (method === 'crm.activity.todo.add' && Number(params.ownerTypeId) === 2) dealId = Number(params.ownerId)
+    if (dealId && opts.protectedDealIds?.has(dealId)) throw new Error('CRM deal is protected from changes')
+    return rawCall(method, params)
+  }
   const clock = opts.now ?? Date.now
   // Кэш с TTL; ошибка не кэшируется: после правки воронок следующий вызов найдёт их заново.
   const cached = <T>(load: () => Promise<T>) => {
@@ -313,6 +325,7 @@ export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
         }) as { ID: string, ORIGIN_ID: string }[]
         const existing = Number(found.find(d => d.ORIGIN_ID === input.requestId)?.ID ?? 0)
         if (existing) {
+          if (opts.protectedDealIds?.has(existing)) throw new Error('CRM deal is protected from changes')
           const item = await getDeal(existing)
           const stageId = String(item?.stageId ?? '')
           const initial = initialStage(await getStages(), stageCategory(stageId))
@@ -324,7 +337,7 @@ export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
         }
         // Итог — сумма итогов строк (НДС с суммы строки, как в корзине и 1С), а не цена × количество.
         const opportunity = sumMoney(input.rows.map(r => lineAmounts(r.price, r.qty, r.vatRate).total))
-        const choice = chooseDeal(await openDeals(input.companyId), await getFunnels(), await getStages())
+        const choice = chooseDeal((await openDeals(input.companyId)).filter(deal => !opts.protectedDealIds?.has(deal.id)), await getFunnels(), await getStages())
         const stageId = await activityStage(choice.categoryId)
         // Перед записью — свежий взгляд на сделку: метку уже поставил другой источник — не трогаем её.
         const before = choice.kind === 'reuse' ? await getDeal(choice.dealId) : null
@@ -384,6 +397,7 @@ export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
 
     /** Стадия сделки; сделки нет — null. */
     async dealStage(dealId: number): Promise<string | null> {
+      if (opts.protectedDealIds?.has(dealId)) return null
       const item = await getDeal(dealId)
       return item?.stageId ? String(item.stageId) : null
     },
@@ -409,11 +423,13 @@ export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
      * Дата платежа по остатку в сделку без смены стадии. `written` — дата записана или уже совпадала; `skip` — сделки нет
      * или она уже не наша (метку источника сменили): больше не пишем; `nofield` — поля на портале нет.
      */
-    async setPaymentDue(dealId: number, day: string, expectedOriginId?: string): Promise<'written' | 'skip' | 'nofield'> {
+    async setPaymentDue(dealId: number, day: string, expectedOriginId?: string, expected?: { companyId: number, currency: string }): Promise<'written' | 'skip' | 'nofield'> {
+      if (opts.protectedDealIds?.has(dealId)) return 'skip'
       const fields = await extraFields({ paymentDue: day })
       if (!Object.keys(fields).length) return 'nofield'
       const deal = await getDeal(dealId)
-      if (!deal || deal.originatorId !== DEAL_ORIGINATOR || (expectedOriginId !== undefined && deal.originId !== expectedOriginId)) return 'skip'
+      if (!deal || deal.originatorId !== DEAL_ORIGINATOR || (expectedOriginId !== undefined && deal.originId !== expectedOriginId)
+        || (expected && (Number(deal.companyId) !== expected.companyId || deal.currencyId !== expected.currency))) return 'skip'
       const field = Object.keys(fields)[0]!
       // Повтор после потерянного ответа не должен снова изменять сделку и запускать её события.
       if (typeof deal[field] === 'string' && deal[field].slice(0, 10) === day) return 'written'
@@ -422,6 +438,7 @@ export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
     },
 
     async dealRowsForSync(dealId: number, requestId: string, expected: { companyId: number, currency: string }): Promise<Array<{ PRODUCT_NAME?: string, QUANTITY?: number | string, PRICE?: number | string, TAX_RATE?: number | string | null }> | null> {
+      if (opts.protectedDealIds?.has(dealId)) return null
       const deal = await getDeal(dealId)
       if (!deal || deal.originatorId !== DEAL_ORIGINATOR || deal.originId !== requestId || Number(deal.companyId) !== expected.companyId || deal.currencyId !== expected.currency) return null
       return await call('crm.deal.productrows.get', { id: dealId }) as Array<{ PRODUCT_NAME?: string, QUANTITY?: number | string, PRICE?: number | string, TAX_RATE?: number | string | null }>
@@ -463,6 +480,7 @@ export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
     },
     /** Заменить товары только в сделке этой заявки и подтвердить результат чтением. */
     async syncDealRows(dealId: number, requestId: string, rows: SyncedDealRow[], expected: { companyId: number, currency: string }): Promise<'changed' | 'same' | 'skip'> {
+      if (opts.protectedDealIds?.has(dealId)) return 'skip'
       const deal = await getDeal(dealId)
       if (!deal || deal.originatorId !== DEAL_ORIGINATOR || deal.originId !== requestId || Number(deal.companyId) !== expected.companyId || deal.currencyId !== expected.currency) return 'skip'
       if (deal.isManualOpportunity !== 'N') throw new DealRowsMismatchError('CRM manual amount is enabled or unknown')
