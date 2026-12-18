@@ -7,11 +7,11 @@ import { COMPANY } from '~~/shared/company'
   <footer class="border-t border-(--ui-color-divider-default) px-4 py-6 text-sm text-(--ui-color-design-plain-content)">
     <div class="mx-auto flex max-w-5xl flex-wrap items-start justify-between gap-4">
       <!-- Ссылки на сайт нет (2026-11-19): сайта поставщика больше нет, логотип остаётся. -->
-      <img src="/logo.png" :alt="COMPANY.name" class="h-6 w-auto">
+      <img src="/algenalight-logo.svg" :alt="COMPANY.name" class="h-9 w-auto max-w-full bg-white">
       <address class="flex flex-col gap-0.5 not-italic">
         <span>{{ COMPANY.address }}</span>
         <a :href="`mailto:${COMPANY.email}`" class="underline">{{ COMPANY.email }}</a>
-        <span>GLN: {{ COMPANY.gln }}</span>
+        <a :href="`tel:${COMPANY.phoneHref}`" class="underline">{{ COMPANY.phone }}</a>
       </address>
       <div class="flex flex-col gap-0.5">
         <span class="font-medium">Режим работы</span>
