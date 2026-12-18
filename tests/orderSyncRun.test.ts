@@ -75,13 +75,38 @@ describe('запуск обмена заказов', () => {
       expect(db.prepare('SELECT key FROM app_state WHERE key = ?').get('terminal-order-pending:1')).toBeTruthy()
       expect(db.prepare('SELECT key FROM app_state WHERE key = ?').get('terminal-order-pending:2')).toBeUndefined()
       mocks.applyOnecStatuses.mockClear()
-      vi.stubGlobal('useOnec', () => ({ completeOrderLines: vi.fn().mockResolvedValue([{ cancelled: true }]) }))
+      vi.stubGlobal('useOnec', () => ({ completeOrderLines: vi.fn().mockResolvedValue([{ cancelled: true }]), refreshOrderStatus: vi.fn().mockResolvedValue({ orderGuid: 'bad', clientGuid: 'client', externalId: '1', status: 'cancelled', documentVersion: 'v2' }) }))
       mocks.runFlow.mockImplementation(async flow => { await flow.consume([]); return { status: 'done' } })
       await runOrderSync()
-      expect(mocks.applyOnecStatuses.mock.calls[0]![0]).toEqual([expect.objectContaining({ orderGuid: 'bad' })])
+      expect(mocks.applyOnecStatuses.mock.calls[0]![0]).toEqual([expect.objectContaining({ orderGuid: 'bad', documentVersion: 'v2' })])
       expect(db.prepare('SELECT key FROM app_state WHERE key = ?').get('terminal-order-pending:1')).toBeUndefined()
+      // Потерянная связь также проверяется повторно, когда документ уже вне обычного окна.
+      db.prepare('INSERT INTO app_state (key, value, updated_at) VALUES (?, ?, ?)').run('terminal-order-orphan:1', JSON.stringify({ orderGuid: 'bad' }), new Date().toISOString())
+      mocks.applyOnecStatuses.mockClear()
+      await runOrderSync()
+      expect(mocks.applyOnecStatuses.mock.calls[0]![0]).toEqual([expect.objectContaining({ orderGuid: 'bad', documentVersion: 'v2' })])
+      expect(db.prepare('SELECT key FROM app_state WHERE key = ?').get('terminal-order-orphan:1')).toBeUndefined()
     }
     finally { log.mockRestore(); db.close() }
+  })
+
+  it('недоступные заказы не блокируют очередь повторов', async () => {
+    const db = new DatabaseSync(':memory:')
+    db.exec('CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)')
+    for (let id = 1; id <= 6; id++) db.prepare('INSERT INTO app_state VALUES (?, ?, ?)').run(`terminal-order-pending:${id}`, JSON.stringify({ orderGuid: `order-${id}` }), `2020-01-0${id}T00:00:00.000Z`)
+    const refresh = vi.fn(async (guid: string) => guid === 'order-6' ? { orderGuid: guid, clientGuid: 'client', externalId: '6', status: 'cancelled', documentVersion: 'v2' } : null)
+    vi.stubGlobal('useDb', () => db)
+    vi.stubGlobal('useOnec', () => ({ refreshOrderStatus: refresh, completeOrderLines: vi.fn().mockResolvedValue([{ cancelled: true }]) }))
+    vi.stubGlobal('useOrderStore', () => ({ findForStatus: () => ({ id: 6, deal_id: 22, client_guid: 'client', currency: 'BYN', status: 'sent' }) }))
+    mocks.runFlow.mockImplementation(async flow => { await flow.consume([]); return { status: 'done' } })
+    mocks.applyOnecStatuses.mockReturnValue(1)
+    try {
+      await runOrderSync()
+      await runOrderSync()
+      expect(refresh).toHaveBeenCalledWith('order-6')
+      expect(db.prepare('SELECT key FROM app_state WHERE key = ?').get('terminal-order-pending:6')).toBeUndefined()
+    }
+    finally { db.close() }
   })
 
   it('передаёт новую дату сразу после чтения 1С, даже если статус не изменился', async () => {

@@ -14,7 +14,7 @@ describe('защита сделок по решению владельца', () 
       if (method === 'crm.deal.productrows.set' || method === 'crm.timeline.comment.add') return true
       throw new Error(method)
     }, { protectedDealIds: new Set([68408]) })
-    expect(await api.dealStage(68408)).toBeNull()
+    await expect(api.dealStage(68408)).rejects.toThrow('protected from changes')
     expect(await api.dealRowsForSync(68408, 'req', { companyId: 1, currency: 'BYN' })).toBeNull()
     expect(await api.syncDealRows(68408, 'req', rows, { companyId: 1, currency: 'BYN' })).toBe('skip')
     expect(await api.setPaymentDue(68408, '2027-01-15', 'req', { companyId: 1, currency: 'BYN' })).toBe('skip')

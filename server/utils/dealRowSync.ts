@@ -217,11 +217,13 @@ export async function syncDealRowsBatch(
     busyOrders.add(order.id)
     const blockKey = `deal-rows-sync-blocked:${order.id}`
     let blocked = false
+    let statusCurrent = false
     try {
       blocked = !!db.prepare('SELECT key FROM app_state WHERE key = ?').get(blockKey)
     const proofRow = db.prepare('SELECT value FROM app_state WHERE key = ?').get(`deal-rows-status:${order.id}`) as { value: string } | undefined
     const proof = proofRow ? JSON.parse(proofRow.value) as { status: string, version: string } : undefined
-    const statusCurrent = order.crmStatus === order.status || (!!proof?.version && proof.status === order.status)
+    const statusPending = db.prepare('SELECT key FROM app_state WHERE key IN (?, ?)').get(`terminal-order-pending:${order.id}`, `terminal-order-orphan:${order.id}`)
+    statusCurrent = !statusPending && (order.crmStatus === order.status || (!!proof?.version && proof.status === order.status))
     const documentVersion = order.crmStatus !== order.status && proof?.status === order.status ? proof.version : undefined
       let verifiedFresh: NonNullable<import('../../shared/onec/schemas').OrderStatusRowT['lines']> | undefined
       if (blocked) {
@@ -261,7 +263,7 @@ export async function syncDealRowsBatch(
       if (blocked) result.failed++
       else if (error instanceof OnecDeletedOrderError) {
         try {
-          if (order.status === 'cancelled' && await api.dealRowsForSync(order.dealId, order.requestId, order) !== null) result.statusEligible.push(order.id)
+          if (statusCurrent && order.status === 'cancelled' && await api.dealRowsForSync(order.dealId, order.requestId, order) !== null) result.statusEligible.push(order.id)
           else result.failed++
         }
         catch { result.failed++ }
@@ -271,7 +273,7 @@ export async function syncDealRowsBatch(
         try {
           if (await api.dealRowsForSync(order.dealId, order.requestId, order) !== null) {
             applyPortalLines?.(order, error.lines)
-            if (order.status === 'delivered') result.statusEligible.push(order.id)
+            if (statusCurrent && order.status === 'delivered') result.statusEligible.push(order.id)
           }
           else result.failed++
         }

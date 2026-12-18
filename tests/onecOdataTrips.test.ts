@@ -122,6 +122,7 @@ describe('рейсы по OData: края', () => {
     migrate(db)
     const f: typeof fetch = async (u) => {
       const url = decodeURIComponent(String(u))
+      if (Number(/[?&]\$skip=(\d+)/.exec(url)?.[1] ?? 0) > 0) return Response.json({ value: [] })
       if (url.includes('Document_ЗаданиеНаПеревозку')) return Response.json({ value: [doc()] })
       if (url.includes('startswith')) return Response.json({ value: [{ Ref_Key: G(70), Number: 'ЗК-7', НомерПоДаннымКлиента: 'ЛК-5', DataVersion: 'o1', Posted: true, Статус: 'КОтгрузке' }] })
       return Response.json({ value: [{ Ref_Key: G(70), Number: 'ЗК-7', Партнер_Key: G(9) }] })
@@ -130,7 +131,7 @@ describe('рейсы по OData: края', () => {
     const on = new OdataOnec(client(f), sqliteVersionStore(db), { tripsEnabled: true, ttlMs: 0 })
     expect((await on.orderStatus({})).items[0]).toMatchObject({ orderGuid: G(70), tripGuid: G(1) })
     // Два рейса с заказом: позднейший; удалённый не назначается.
-    const two: typeof fetch = async (u, i) => decodeURIComponent(String(u)).includes('Document_ЗаданиеНаПеревозку')
+    const two: typeof fetch = async (u, i) => Number(new URL(String(u)).searchParams.get('$skip') ?? 0) > 0 ? Response.json({ value: [] }) : decodeURIComponent(String(u)).includes('Document_ЗаданиеНаПеревозку')
       ? Response.json({ value: [doc(), doc({ Ref_Key: G(2), ДатаВремяРейсаПланС: '2026-10-25T08:00:00' }), doc({ Ref_Key: G(3), DeletionMark: true, ДатаВремяРейсаПланС: '2026-10-27T08:00:00' })] })
       : f(u, i)
     const db2 = new DatabaseSync(':memory:')

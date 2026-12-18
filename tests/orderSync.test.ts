@@ -85,6 +85,28 @@ describe('синхронизация заявок', () => {
     expect(deps.orders.byId(ids[0]!)!.payment_due_crm).toBeNull()
   })
 
+  it('не отменяет заявку и не создаёт заказ в 1С, если сделка защищена', async () => {
+    const id = sent(1, 68408)
+    deps.b24.dealStage.mockRejectedValueOnce(new Error('CRM deal is protected from changes'))
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      await syncOrders(deps)
+      expect(deps.orders.byId(id)!.status).toBe('sent')
+      expect(deps.createOnecOrder).not.toHaveBeenCalled()
+    }
+    finally { log.mockRestore() }
+  })
+
+  it('передаёт дату подтверждённой заявки независимо от позиции очереди дат', async () => {
+    const ids: number[] = []
+    for (let i = 1; i <= 51; i++) ids.push(sent(i, 1000 + i))
+    const update = db.prepare("UPDATE order_request SET status = 'shipped', payment_due = '2026-12-21' WHERE id = ?")
+    for (const id of ids) update.run(id)
+    expect(await reportPaymentDue(deps, new Set([ids[50]!]))).toBe(1)
+    expect(deps.b24.setPaymentDue).toHaveBeenCalledTimes(1)
+    expect(deps.b24.setPaymentDue).toHaveBeenCalledWith(1051, '2026-12-21', expect.any(String), { companyId: 7, currency: 'BYN' })
+  })
+
   describe('досылка', () => {
     it('старше минуты — досылается; моложе — нет; со сделкой — нет', async () => {
       begin(1, '2026-10-12T09:58:30Z')

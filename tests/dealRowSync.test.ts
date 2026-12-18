@@ -425,10 +425,12 @@ describe('подтверждённая кассовая выдача', () => {
       const run = () => syncDealRowsBatch(db, api, read, lookup, () => { stored++ })
       expect((await run()).statusEligible).toEqual([])
       db.exec("UPDATE order_request SET status = 'delivered'")
+      expect((await run()).statusEligible).toEqual([])
+      db.prepare('INSERT INTO app_state VALUES (?, ?, ?)').run('deal-rows-status:29', JSON.stringify({ status: 'delivered', version: 'v1' }), 'now')
       expect((await run()).statusEligible).toEqual([29])
       own = false
       expect((await run()).statusEligible).toEqual([])
-      expect(stored).toBe(2)
+      expect(stored).toBe(3)
       expect(writes).toBe(0)
     }
     finally { log.mockRestore(); db.close() }

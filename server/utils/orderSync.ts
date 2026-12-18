@@ -305,6 +305,7 @@ export async function reportToCrm(deps: Pick<OrderSyncDeps, 'orders' | 'b24' | '
           cancelledIn1C: status === 'cancelled' && target.semantics === 'failure',
           ...(paymentDue ? { paymentDue } : {}),
           expectedOriginId: row.request_id, expectedCompanyId: row.company_id, expectedCurrency: row.currency, expectedStageId: stageId!,
+          ...(eligible && verifiedRows?.[row.id] ? { expectedRows: verifiedRows[row.id] } : {}),
         })
       }
       const number = neutralizeBb(row.onec_number ?? '')
@@ -332,9 +333,12 @@ export async function reportToCrm(deps: Pick<OrderSyncDeps, 'orders' | 'b24' | '
  * Дата платежа по остатку → «Дата последнего платежа» сделки (ТЗ 08.12.2026): только сделки из ЛК,
  * только отгруженные и доставленные; поменялась в 1С — перепишем. Робот клиента ставит по ней дело.
  */
-export async function reportPaymentDue(deps: Pick<OrderSyncDeps, 'orders' | 'b24'>): Promise<number> {
+export async function reportPaymentDue(deps: Pick<OrderSyncDeps, 'orders' | 'b24'>, eligible?: ReadonlySet<number>): Promise<number> {
   let n = 0
-  for (const row of deps.orders.paymentDueBehind()) {
+  const candidates = eligible
+    ? [...eligible].map(id => deps.orders.byId(id)).filter((row): row is NonNullable<typeof row> => !!row && !!row.deal_id && !!row.payment_due && (row.status === 'shipped' || row.status === 'delivered') && row.payment_due_crm !== row.payment_due)
+    : deps.orders.paymentDueBehind()
+  for (const row of candidates) {
     try {
       // Поля нет — повторим, когда администратор его заведёт; сделка не наша или удалена — больше не пишем.
       const res = await deps.b24.setPaymentDue(row.deal_id!, row.payment_due!, row.request_id, { companyId: row.company_id, currency: row.currency })
@@ -345,7 +349,7 @@ export async function reportPaymentDue(deps: Pick<OrderSyncDeps, 'orders' | 'b24
     catch (e) {
       console.error(`[orders:sync] payment date ${row.id}: ${errKind(e)}`)
     }
-    finally { deps.orders.paymentDueAttempted(row.id) }
+    finally { if (!eligible) deps.orders.paymentDueAttempted(row.id) }
   }
   return n
 }

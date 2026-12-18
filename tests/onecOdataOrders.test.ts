@@ -180,6 +180,7 @@ describe('суммы строк 1С с налогом и скидкой', () => 
   it('при отсутствии дополнительного поля сохраняет совместимость прежнего состава', async () => {
     const fetch: typeof globalThis.fetch = async (input) => {
       const url = decodeURIComponent(String(input))
+      if (Number(/[?&]\$skip=(\d+)/.exec(url)?.[1] ?? 0) > 0) return Response.json({ value: [] })
       if (url.includes('СтавкаНДС_Key')) return Response.json({ 'odata.error': { message: { value: 'Сегмент пути СтавкаНДС_Key не найден!' } } }, { status: 400 })
       return Response.json({ value: [{ Ref_Key: G(77), LineNumber: '1', Номенклатура_Key: G(10), Количество: 6, Цена: 10.15, СуммаСНДС: 67.25, Отменено: false }] })
     }
@@ -228,7 +229,7 @@ describe('заказ по OData: статусы', () => {
     // «К выполнению» — сверка доставки берёт уже прочитанное состояние.
     const w = onec({ existing: [{ ...doc, Статус: 'КОтгрузке' }], extra: { InformationRegister_СостоянияЗаказовКлиентов: [{ Заказ: G(77), Состояние: 'ГотовКОтгрузке' }] } })
     await readOrderStatuses(w.client, new Date('2026-10-21T09:00:00Z'))
-    expect(w.calls.filter(c => c.url.includes('СостоянияЗаказовКлиентов'))).toHaveLength(1)
+    expect(w.calls.filter(c => c.url.includes('СостоянияЗаказовКлиентов'))).toHaveLength(2)
     const f = onec({ existing: [doc] })
     const list = f.client.list.bind(f.client)
     f.client.list = (async (set: string, q: never) => {
@@ -457,6 +458,16 @@ describe('статусы по 1С: задание на перевозку и о�
     expect(old.calls.filter(c => c.url.includes('РасходныйОрдер') || c.url.includes('Document_ЗаказКлиента_Товары'))).toHaveLength(0)
     const fresh = onec({ existing: [{ ...doc, Статус: 'Закрыт', Date: '2026-10-01T00:00:00' }], extra: { ...lines } })
     expect((await readOrderStatuses(fresh.client, new Date('2026-10-21T09:00:00Z')))[0]!.row.status).toBe('cancelled')
+  })
+
+  it('не подтверждает статус при ошибке чтения отгрузки', async () => {
+    const t = onec({ existing: [doc], fail: ['Document_РасходныйОрдерНаТовары_ТоварыПоРаспоряжениям'] })
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const [row] = await readOrderStatuses(t.client, new Date('2026-10-21T09:00:00Z'))
+      expect(row!.row.statusUncertain).toBe(true)
+    }
+    finally { log.mockRestore() }
   })
 
   it('при ошибке графика оплаты статус отмечает дату как недостоверную', async () => {

@@ -406,6 +406,12 @@ describe('сделка в CRM', () => {
     ufCrm_1639068391752: { title: 'Дата последнего платежа', type: 'date' },
   }
 
+  it('не занимает сделку с нулевой суммой, если в ней есть товары', async () => {
+    const f = fake([], [openDeal(60, 2, 'C2:NEW')], { items: { 60: { companyId: 7, stageId: 'C2:NEW' } }, rows: { 60: [{ PRODUCT_NAME: 'Бесплатный товар', QUANTITY: 1, PRICE: 0 }] } })
+    expect(await createB24Orders(f.call).createDeal(deal)).toBe(77)
+    expect(f.calls.some(c => c.method === 'crm.deal.productrows.set' && c.params.id === 60)).toBe(false)
+  })
+
   it('не занимает защищённую сделку для новой заявки', async () => {
     const f = fake([], [openDeal(60, 2, 'C2:NEW')])
     expect(await createB24Orders(f.call, { protectedDealIds: new Set([60]) }).createDeal(deal)).toBe(77)

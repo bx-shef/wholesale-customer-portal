@@ -64,12 +64,22 @@ export function runOrderSync() {
           return
         }
         // Отклонённые терминальные статусы переживают курсор и повторяются отдельно.
-        const pending = state.prepare("SELECT key, value FROM app_state WHERE key LIKE 'terminal-order-pending:%' ORDER BY updated_at, key LIMIT 5").all() as Array<{ key: string, value: string }>
+        const pending = [
+          ...state.prepare("SELECT key, value FROM app_state WHERE key LIKE 'terminal-order-pending:%' ORDER BY updated_at, key LIMIT 4").all(),
+          ...state.prepare("SELECT key, value FROM app_state WHERE key LIKE 'terminal-order-orphan:%' ORDER BY updated_at, key LIMIT 1").all(),
+        ] as Array<{ key: string, value: string }>
         const byGuid = new Map<string, OrderStatusRowT>()
         for (const row of rows) byGuid.set(row.orderGuid.toLowerCase(), row)
         for (const saved of pending) {
-          const row = JSON.parse(saved.value) as OrderStatusRowT
-          if (!byGuid.has(row.orderGuid.toLowerCase())) byGuid.set(row.orderGuid.toLowerCase(), row)
+          const old = JSON.parse(saved.value) as OrderStatusRowT
+          if (byGuid.has(old.orderGuid.toLowerCase())) continue
+          // Устаревшую версию не применяем: документ мог измениться вне окна общего чтения.
+          try {
+            const fresh = await onec.refreshOrderStatus?.(old.orderGuid)
+            if (fresh) byGuid.set(fresh.orderGuid.toLowerCase(), fresh)
+          }
+          catch { console.error('[sync:orders] pending order refresh unavailable') }
+          finally { state.prepare('UPDATE app_state SET updated_at = ? WHERE key = ?').run(new Date().toISOString(), saved.key) }
         }
         for (const row of byGuid.values()) {
           const order = deps.orders.findForStatus(row.orderGuid)
@@ -81,7 +91,7 @@ export function runOrderSync() {
               state.prepare(`INSERT INTO app_state (key, value, updated_at) VALUES (?, ?, ?)
                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`)
                 .run(saved.key.replace('terminal-order-pending:', 'terminal-order-orphan:'), saved.value, new Date().toISOString())
-              state.prepare('DELETE FROM app_state WHERE key = ?').run(saved.key)
+              if (saved.key.startsWith('terminal-order-pending:')) state.prepare('DELETE FROM app_state WHERE key = ?').run(saved.key)
             }
             continue
           }
@@ -102,7 +112,7 @@ export function runOrderSync() {
                 .run(`deal-rows-reserve:${order.id}`, JSON.stringify(snapshot), new Date().toISOString())
             }
             applied += applyOnecStatuses([row], deps, { suppressLineNote: true, skipLineStorage: true, requireOwnership: true })
-            state.prepare('DELETE FROM app_state WHERE key = ?').run(pendingKey)
+            state.prepare('DELETE FROM app_state WHERE key IN (?, ?)').run(pendingKey, `terminal-order-orphan:${order.id}`)
           }
           catch (error) {
             state.prepare(`INSERT INTO app_state (key, value, updated_at) VALUES (?, ?, ?)
@@ -144,7 +154,7 @@ export function runOrderSync() {
         verifiedRows = dealResult.verifiedRows
       }
       summary.reported += await reportToCrm(deps, () => deps.b24.stages(), eligible, verifiedRows)
-      summary.reported += await reportPaymentDue(deps)
+      summary.reported += await reportPaymentDue(deps, eligible)
     }
     const terminalPending = onec.completeOrderLines ? Number((state.prepare("SELECT COUNT(*) AS n FROM app_state WHERE key LIKE 'terminal-order-pending:%'").get() as { n: number }).n) : 0
     const terminalOrphan = onec.completeOrderLines ? Number((state.prepare("SELECT COUNT(*) AS n FROM app_state WHERE key LIKE 'terminal-order-orphan:%'").get() as { n: number }).n) : 0

@@ -44,7 +44,7 @@ export const REASON_CANCELLED_IN_1C = 'Отменен менеджером в 1�
 export const DEAL_FIELD_PAYMENT_DUE = 'Дата последнего платежа'
 
 /** Что дописать в сделку вместе со стадией: причину отказа «из 1С» и дату платежа по остатку. */
-export interface DealExtras { cancelledIn1C?: boolean, paymentDue?: string | null, expectedOriginId?: string, expectedCompanyId?: number, expectedCurrency?: string, expectedStageId?: string }
+export interface DealExtras { cancelledIn1C?: boolean, paymentDue?: string | null, expectedOriginId?: string, expectedCompanyId?: number, expectedCurrency?: string, expectedStageId?: string, expectedRows?: SyncedDealRow[] }
 
 /** Окно создания копии роботом от закрытия нашей сделки (`movedTime`): робот копирует за секунды. */
 export const COPY_BEFORE_MS = 60_000
@@ -345,7 +345,9 @@ export function createB24Orders(rawCall: B24Call, opts: B24OrdersOptions = {}) {
         // Сделка ключа — только этой компании, своя метка `access-{companyId}` и всё ещё «Проявил активность».
         const keyFree = !!before && isKeyDeal({ originatorId: String(before.originatorId ?? ''), originId: String(before.originId ?? ''), opportunity: Number(before.opportunity ?? 0) || 0 })
           && String(before.originId) === `${KEY_DEAL_ORIGIN}${input.companyId}` && Number(before.companyId) === input.companyId && String(before.stageId) === stageId
-        const free = !!before && (!String(before.originatorId ?? '') || keyFree)
+        const existingRows = choice.kind === 'reuse' && before ? await call('crm.deal.productrows.get', { id: choice.dealId }) : null
+        // Нулевая сумма сама по себе не доказывает, что товарная часть пуста.
+        const free = !!before && (!String(before.originatorId ?? '') || keyFree) && Array.isArray(existingRows) && existingRows.length === 0
         if (choice.kind === 'reuse' && !free) console.error(`[b24] deal ${choice.dealId} already taken, creating a new one`)
         if (choice.kind === 'reuse' && free) {
           // Метка ORIGIN_ID — первым же вызовом: сбой дальше повторится на этой сделке, а не на новой.
@@ -397,7 +399,7 @@ export function createB24Orders(rawCall: B24Call, opts: B24OrdersOptions = {}) {
 
     /** Стадия сделки; сделки нет — null. */
     async dealStage(dealId: number): Promise<string | null> {
-      if (opts.protectedDealIds?.has(dealId)) return null
+      if (opts.protectedDealIds?.has(dealId)) throw new Error('CRM deal is protected from changes')
       const item = await getDeal(dealId)
       return item?.stageId ? String(item.stageId) : null
     },
@@ -414,6 +416,17 @@ export function createB24Orders(rawCall: B24Call, opts: B24OrdersOptions = {}) {
           || (extras.expectedStageId !== undefined && deal.stageId !== extras.expectedStageId)) {
           if (extras.expectedCompanyId !== undefined || extras.expectedStageId !== undefined) throw new Error('CRM deal identity or stage changed before update')
           return
+        }
+      }
+      if (extras.expectedRows) {
+        const rows = await call('crm.deal.productrows.get', { id: dealId }) as SyncedDealRow[]
+        const total = extras.expectedRows.reduce((sum, row) => sum + Math.round(row.PRICE * row.QUANTITY * 100), 0)
+        const deal = await getDeal(dealId)
+        if (!Array.isArray(rows) || !sameDealRows(extras.expectedRows, rows) || !deal || deal.originatorId !== DEAL_ORIGINATOR
+          || deal.originId !== extras.expectedOriginId || Number(deal.companyId) !== extras.expectedCompanyId || deal.currencyId !== extras.expectedCurrency
+          || deal.stageId !== extras.expectedStageId || deal.isManualOpportunity !== 'N' || deal.opportunity === null || deal.opportunity === undefined
+          || String(deal.opportunity).trim() === '' || !Number.isFinite(Number(deal.opportunity)) || Math.round(Number(deal.opportunity) * 100) !== total) {
+          throw new DealRowsMismatchError('CRM rows or deal changed before stage update')
         }
       }
       await call('crm.item.update', { entityTypeId: 2, id: dealId, fields: { stageId, ...fields } })
