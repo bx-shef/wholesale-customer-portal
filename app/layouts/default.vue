@@ -109,7 +109,7 @@ watch(me, (v) => { if (v) bindCompany(v.company.id) })
       <template #header="{ collapsed }">
         <B24DashboardSidebarCollapse :icon="HamburgerMenuIcon" class="size-9 px-2" />
         <!-- Логотип и название — не ссылка: в каталог ведёт пункт меню. -->
-        <img v-if="!collapsed" src="/logo.png" alt="Алгена — личный кабинет" class="h-7 w-auto shrink-0">
+        <img v-if="!collapsed" src="/algenalight-icon.svg" alt="АльгенаЛайт — личный кабинет" class="size-7 shrink-0">
         <!-- «В наличии» — в шапке меню: она не прокручивается вместе с длинным списком разделов. -->
         <B24Switch v-if="!collapsed" :model-value="catalogFilters.inStock" size="xs" label="Только в наличии" class="basis-full ps-1 pb-2" @update:model-value="v => setInStock(!!v)" />
       </template>
