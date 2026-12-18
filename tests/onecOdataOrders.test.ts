@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
-import { ODataClient } from '../server/services/onecOdata'
+import { ODataClient, ODATA_PAGE } from '../server/services/onecOdata'
 import { addressGuid } from '../server/services/onecOdataClients'
-import { aggregateTrips, CLOSED_SKIP_DAYS, createOdataOrder, orderBody, orderMarker, ORDER_STATE_STATUS, orderStatusOf, orderStatusRow, readDeliveryConfirmed, readOrderLines, orderLinesOf, readOrderStatuses, readCompleteOrderLines, testOrderGuid } from '../server/services/onecOdataOrders'
+import { aggregateTrips, CLOSED_SKIP_DAYS, createOdataOrder, orderBody, orderMarker, ORDER_STATE_STATUS, orderStatusOf, orderStatusRow, readDeliveryConfirmed, readShipping, readOrderLines, orderLinesOf, readOrderStatuses, readCompleteOrderLines, testOrderGuid } from '../server/services/onecOdataOrders'
 import { OrderRequest, OrderStatusRow } from '../shared/onec/schemas'
 
 const G = (n: number) => `00000000-0000-0000-0000-${String(n).padStart(12, '0')}`
@@ -386,6 +386,44 @@ describe('статусы по 1С: задание на перевозку и о�
     expect((await run(doc, extra))[0]!.row).toMatchObject({ status: 'shipped', shipmentDate: '2026-10-28' })
     const both = { ...extra, Document_ЗаданиеНаПеревозку: [{ Ref_Key: G(81), Статус: 'Закрыто', Date: '2026-10-29T00:00:00' }, { Ref_Key: G(83), Статус: 'Закрыто', Date: '2026-10-26T00:00:00' }] }
     expect((await run(doc, both))[0]!.row).toMatchObject({ status: 'delivered', shipmentDate: '2026-10-29' })
+  })
+
+  it('учитывает незакрытое задание на следующей странице распоряжений', async () => {
+    const order = G(77)
+    const issueRows = [
+      ...Array.from({ length: ODATA_PAGE }, (_, index) => ({ Ref_Key: G(80), LineNumber: String(index + 1), Распоряжение: order })),
+      { Ref_Key: G(82), LineNumber: '1', Распоряжение: order },
+    ]
+    const sets: Record<string, object[]> = {
+      Document_РасходныйОрдерНаТовары_ТоварыПоРаспоряжениям: issueRows,
+      Document_РасходныйОрдерНаТовары: [{ Ref_Key: G(80), Posted: true, ЗаданиеНаПеревозку_Key: G(81) }, { Ref_Key: G(82), Posted: true, ЗаданиеНаПеревозку_Key: G(83) }],
+      Document_ЗаданиеНаПеревозку: [{ Ref_Key: G(81), Статус: 'Закрыто' }, { Ref_Key: G(83), Статус: 'Отправлено' }],
+    }
+    const client = { list: async (set: string, query: Record<string, string>) => (sets[set] ?? []).slice(Number(query.$skip ?? 0), Number(query.$skip ?? 0) + Number(query.$top ?? ODATA_PAGE)) } as unknown as ODataClient
+    const result = await readShipping(client, [order], new Set([order]))
+    expect(result.trips.get(order)?.status).toBe('shipped')
+  })
+
+  it('не считает заказ доставленным при недостающем звене второго перемещения', async () => {
+    const issueRows = [{ Ref_Key: G(80), Распоряжение: G(77) }, { Ref_Key: G(82), Распоряжение: G(77) }]
+    const active = { Ref_Key: G(80), Posted: true, ЗаданиеНаПеревозку_Key: G(81) }
+    const second = { Ref_Key: G(82), Posted: true, ЗаданиеНаПеревозку_Key: G(83) }
+    const closed = { Ref_Key: G(81), Статус: 'Закрыто', Date: '2026-10-26T00:00:00' }
+    for (const issueList of [[active], [active, second], [active, { ...second, Posted: false }], [active, { ...second, ЗаданиеНаПеревозку_Key: '' }]]) {
+      const extra = { Document_РасходныйОрдерНаТовары_ТоварыПоРаспоряжениям: issueRows, Document_РасходныйОрдерНаТовары: issueList, Document_ЗаданиеНаПеревозку: [closed] }
+      expect((await run(doc, extra))[0]!.row.status).toBe('shipped')
+    }
+  })
+
+  it('исключает помеченные на удаление перемещения, но учитывает закрытые', async () => {
+    const base = {
+      Document_РасходныйОрдерНаТовары_ТоварыПоРаспоряжениям: [{ Ref_Key: G(80), Распоряжение: G(77) }, { Ref_Key: G(82), Распоряжение: G(77) }],
+      Document_РасходныйОрдерНаТовары: [{ Ref_Key: G(80), Posted: true, ЗаданиеНаПеревозку_Key: G(81) }, { Ref_Key: G(82), Posted: true, ЗаданиеНаПеревозку_Key: G(83) }],
+      Document_ЗаданиеНаПеревозку: [{ Ref_Key: G(81), Статус: 'Закрыто' }, { Ref_Key: G(83), Статус: 'Отправлено', DeletionMark: true }],
+    }
+    expect((await run(doc, base))[0]!.row.status).toBe('delivered')
+    const removedIssue = { ...base, Document_РасходныйОрдерНаТовары: [base.Document_РасходныйОрдерНаТовары[0]!, { ...base.Document_РасходныйОрдерНаТовары[1]!, DeletionMark: true }] }
+    expect((await run(doc, removedIssue))[0]!.row.status).toBe('delivered')
   })
 
   it('aggregateTrips: все закрыты — delivered; есть иное — shipped; только иное — нет', () => {

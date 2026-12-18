@@ -965,7 +965,7 @@ export async function readShipping(client: ODataClient, orders: string[], confir
   // 1. Расходные ордера по заказу — строки «Товары по распоряжениям».
   const issueOf = new Map<string, Set<string>>()
   for (const $filter of orFilters(orders.map(g => `Распоряжение eq ${orderRef(g)}`))) {
-    const rows = await client.list<{ Ref_Key: string, Распоряжение?: string }>('Document_РасходныйОрдерНаТовары_ТоварыПоРаспоряжениям', { $select: 'Ref_Key,Распоряжение', $filter })
+    const rows = await listAll<{ Ref_Key: string, Распоряжение?: string }>(client, 'Document_РасходныйОрдерНаТовары_ТоварыПоРаспоряжениям', { $select: 'Ref_Key,LineNumber,Распоряжение', $filter }, 'Ref_Key,LineNumber')
     for (const r of rows) {
       const g = (r.Распоряжение ?? '').toLowerCase()
       if (!issueOf.has(g)) issueOf.set(g, new Set())
@@ -976,10 +976,12 @@ export async function readShipping(client: ODataClient, orders: string[], confir
   if (!issues.length) return out
   // 2. Ордер проведён и с заданием на перевозку; «К отгрузке» — для «точно приедет».
   const tripOfIssue = new Map<string, { trip: string, ready: boolean }>()
+  const deletedIssues = new Set<string>()
   for (const $filter of orFilters(issues.map(g => `Ref_Key eq guid'${assertGuid(g)}'`))) {
-    const rows = await client.list<{ Ref_Key: string, Статус?: string, Posted?: boolean, DeletionMark?: boolean, ЗаданиеНаПеревозку_Key?: string }>('Document_РасходныйОрдерНаТовары', { $select: 'Ref_Key,Статус,Posted,DeletionMark,ЗаданиеНаПеревозку_Key', $filter })
+    const rows = await listAll<{ Ref_Key: string, Статус?: string, Posted?: boolean, DeletionMark?: boolean, ЗаданиеНаПеревозку_Key?: string }>(client, 'Document_РасходныйОрдерНаТовары', { $select: 'Ref_Key,Статус,Posted,DeletionMark,ЗаданиеНаПеревозку_Key', $filter })
     for (const r of rows) {
       const trip = (r.ЗаданиеНаПеревозку_Key ?? '').toLowerCase()
+      if (r.DeletionMark) deletedIssues.add(r.Ref_Key.toLowerCase())
       if (r.Posted && !r.DeletionMark && trip && trip !== EMPTY_REF) tripOfIssue.set(r.Ref_Key.toLowerCase(), { trip, ready: (r.Статус ?? '').trim() === ISSUE_READY })
     }
   }
@@ -987,10 +989,11 @@ export async function readShipping(client: ODataClient, orders: string[], confir
   if (!tripIds.length) return out
   // 3. Статус и дата задания.
   const tripState = new Map<string, { status: 'delivered' | 'shipped' | 'other', date: string | null }>()
+  const deletedTrips = new Set<string>()
   for (const $filter of orFilters(tripIds.map(g => `Ref_Key eq guid'${assertGuid(g)}'`))) {
-    const rows = await client.list<{ Ref_Key: string, Статус?: string, Date?: string, DeletionMark?: boolean }>('Document_ЗаданиеНаПеревозку', { $select: 'Ref_Key,Статус,Date,DeletionMark', $filter })
+    const rows = await listAll<{ Ref_Key: string, Статус?: string, Date?: string, DeletionMark?: boolean }>(client, 'Document_ЗаданиеНаПеревозку', { $select: 'Ref_Key,Статус,Date,DeletionMark', $filter })
     for (const r of rows) {
-      if (r.DeletionMark) continue
+      if (r.DeletionMark) { deletedTrips.add(r.Ref_Key.toLowerCase()); continue }
       const st = (r.Статус ?? '').trim()
       // Прочие статусы («Формируется», «К погрузке») тоже помним: с ними заказ не доставлен.
       const status = st === TRIP_CLOSED ? 'delivered' : st === TRIP_SENT ? 'shipped' : 'other'
@@ -999,15 +1002,22 @@ export async function readShipping(client: ODataClient, orders: string[], confir
   }
   for (const [order, set] of issueOf) {
     const seen = new Map<string, { status: 'delivered' | 'shipped' | 'other', date: string | null }>()
+    let incomplete = false
+    let readyClosed = false
     for (const i of set) {
+      if (deletedIssues.has(i)) continue
       const link = tripOfIssue.get(i)
+      if (link && deletedTrips.has(link.trip)) continue
       const t = link && tripState.get(link.trip)
-      if (!link || !t) continue
+      if (!link || !t) { incomplete = true; continue }
       seen.set(link.trip, t)
-      if (t.status === 'delivered' && link.ready && confirmable.has(order) && STATE_READY.has(states?.get(order) ?? '')) out.confirmed.add(order)
+      if (t.status === 'delivered' && link.ready) readyClosed = true
     }
-    const trip = aggregateTrips([...seen.values()])
+    const values = [...seen.values()]
+    if (incomplete) values.push({ status: 'other', date: null })
+    const trip = aggregateTrips(values)
     if (trip) out.trips.set(order, trip)
+    if (!incomplete && trip?.status === 'delivered' && readyClosed && confirmable.has(order) && STATE_READY.has(states?.get(order) ?? '')) out.confirmed.add(order)
   }
   return out
 }
