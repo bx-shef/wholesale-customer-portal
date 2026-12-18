@@ -58,7 +58,7 @@ export async function deliverConfirmedComment(
           const matches = sameDealRows(pending.rows, actual) && Math.round(amount * 100) === target
           const again = matches ? await api.dealRowsForSync(order.dealId, order.requestId, order) : null
           const amountAgain = matches ? await api.dealAmountForSync(order.dealId, order.requestId, order) : null
-          const confirmed = !!again && amountAgain !== null && sameDealRows(pending.rows, again) && Math.round(amountAgain * 100) === target
+          const confirmed = !!again && amountAgain !== null && sameDealRows(pending.rows, again) && Math.round(amountAgain * 100) === target && await api.dealAutoAmountForSync(order.dealId, order.requestId, order)
           if (confirmed) queueConfirmedComment(db, order.id, { ...pending, confirmed: true })
         }
       }
@@ -121,13 +121,27 @@ export async function reconcileDeal(
   const save = (pending: PendingSync) => db.prepare(`INSERT INTO app_state (key, value, updated_at) VALUES (?, ?, ?)
     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`).run(key, JSON.stringify(pending), new Date().toISOString())
   const clear = () => db.prepare('DELETE FROM app_state WHERE key = ?').run(key)
+  const confirmReadOnly = async (expectedRows: SyncedDealRow[]) => {
+    const target = expectedRows.reduce((sum, row) => sum + Math.round(row.PRICE * row.QUANTITY * 100), 0)
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const actual = await api.dealRowsForSync(order.dealId, order.requestId, order)
+      const amount = await api.dealAmountForSync(order.dealId, order.requestId, order)
+      const automatic = await api.dealAutoAmountForSync(order.dealId, order.requestId, order)
+      if (!actual || !sameDealRows(expectedRows, actual) || amount === null || Math.round(amount * 100) !== target || !automatic) {
+        throw new DealRowsMismatchError('CRM rows or amount not confirmed')
+      }
+    }
+  }
   let current = await api.dealRowsForSync(order.dealId, order.requestId, order)
   if (current === null) return 'skip'
   const old = read()
   if (old) {
     const pending = JSON.parse(old.value) as PendingSync
-    if (sameDealRows(pending.rows, current) && sameDealRows(pending.rows, desired)) {
-      if (await api.syncDealRows(order.dealId, order.requestId, pending.rows, order) === 'skip') return 'skip'
+    if (pending.confirmed) {
+      queueConfirmedComment(db, order.id, pending)
+    }
+    else if (sameDealRows(pending.rows, current)) {
+      await confirmReadOnly(pending.rows)
       save({ ...pending, confirmed: true })
       queueConfirmedComment(db, order.id, { ...pending, confirmed: true })
       current = await api.dealRowsForSync(order.dealId, order.requestId, order)
@@ -135,15 +149,15 @@ export async function reconcileDeal(
     }
     else {
       // Неизвестный результат предыдущей записи нельзя заменять новыми товарами без сверки.
-      if (!pending.confirmed) throw new DealRowsMismatchError('Previous CRM write was not confirmed')
-      queueConfirmedComment(db, order.id, pending)
+      throw new DealRowsMismatchError('Previous CRM write was not confirmed')
     }
   }
   const amount = await api.dealAmountForSync(order.dealId, order.requestId, order)
   if (amount === null) return 'skip'
   const target = desired.reduce((sum, row) => sum + Math.round(row.PRICE * row.QUANTITY * 100), 0)
   if (sameDealRows(desired, current) && Math.round(amount * 100) === target) {
-    return await api.syncDealRows(order.dealId, order.requestId, desired, order)
+    await confirmReadOnly(desired)
+    return 'same'
   }
   const marker = `синхронизация ЛК ${randomUUID()}`
   const amountNote = Math.round(amount * 100) === target ? '' : ` Сумма сделки: ${amount.toFixed(2)} → ${(target / 100).toFixed(2)}.`

@@ -318,8 +318,29 @@ describe('новые данные 1С после потерянного отве
       commentDealSync: async () => {},
     }
     db.prepare('INSERT INTO app_state VALUES (?, ?, ?)').run('deal-rows-sync:30', JSON.stringify({ marker: 'old', text: 'old', rows: oldRows }), 'now')
-    await expect(reconcileDeal(db, api, { id: 30, dealId: 68408, requestId: 'request', companyId: 1, currency: 'BYN' }, desired)).rejects.toThrow('Previous CRM write was not confirmed')
+    await expect(reconcileDeal(db, api, { id: 30, dealId: 68408, requestId: 'request', companyId: 1, currency: 'BYN' }, desired)).rejects.toThrow('CRM rows or amount not confirmed')
     expect(writes).toEqual([])
+    db.close()
+  })
+})
+
+describe('проверка состава без записи', () => {
+  it('не записывает товары, если состав изменился во время проверки', async () => {
+    const db = new DatabaseSync(':memory:')
+    db.exec('CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)')
+    let reads = 0
+    let writes = 0
+    const api: DealSyncApi = {
+      dealRowsForSync: async () => ++reads === 1 ? desired : [{ ...desired[0]!, PRODUCT_NAME: 'Другой товар' }],
+      dealAmountForSync: async () => 24,
+      dealAutoAmountForSync: async () => true,
+      dealRowsWriteSafe: async () => true,
+      syncDealRows: async () => { writes++; return 'changed' },
+      hasDealSyncComment: async () => false,
+      commentDealSync: async () => {},
+    }
+    await expect(reconcileDeal(db, api, { id: 30, dealId: 68408, requestId: 'request', companyId: 1, currency: 'BYN' }, desired)).rejects.toThrow('CRM rows or amount not confirmed')
+    expect(writes).toBe(0)
     db.close()
   })
 })
