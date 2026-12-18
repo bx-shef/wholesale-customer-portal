@@ -71,10 +71,13 @@ export function sameDealRows(expected: SyncedDealRow[], actual: Array<{
   PRICE_EXCLUSIVE?: number | string | null
   TAX_INCLUDED?: string
 }>): boolean {
-  if (expected.length !== actual.length) return false
+  if (!Array.isArray(actual) || expected.length !== actual.length) return false
   return expected.every((row, index) => {
     const got = actual[index]
-    if (!got || got.PRODUCT_NAME !== row.PRODUCT_NAME || Number(got.PRODUCT_ID) !== row.PRODUCT_ID || got.MEASURE_NAME !== row.MEASURE_NAME) return false
+    if (!got || got.PRODUCT_NAME !== row.PRODUCT_NAME || got.MEASURE_NAME !== row.MEASURE_NAME) return false
+    const numeric = [got.PRODUCT_ID, got.QUANTITY, got.PRICE, got.TAX_RATE, got.PRICE_NETTO, got.PRICE_EXCLUSIVE]
+    if (numeric.some(value => (typeof value !== 'number' && typeof value !== 'string') || (typeof value === 'string' && value.trim() === '') || !Number.isFinite(Number(value)))) return false
+    if (Number(got.PRODUCT_ID) !== row.PRODUCT_ID) return false
     const qty = Number(got.QUANTITY)
     const price = Number(got.PRICE)
     const net = got.PRICE_NETTO === null || got.PRICE_NETTO === undefined ? Number.NaN : Number(got.PRICE_NETTO)

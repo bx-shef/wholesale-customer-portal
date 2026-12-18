@@ -34,6 +34,17 @@ describe('строки 1С для сделки', () => {
     expect(sameDealRows(expected, [{ ...row, PRODUCT_ID: 42 }])).toBe(false)
     expect(sameDealRows(expected, [])).toBe(false)
   })
+  it('не подтверждает пустые значения числовых полей CRM как нули', () => {
+    const expected = dealRowsFromOnec([{ ...line, price: 0, total: 0, netTotal: 0, vatAmount: 0, vatRate: 0 }], lookup)
+    const row = expected[0]!
+    for (const field of ['PRODUCT_ID', 'QUANTITY', 'PRICE', 'TAX_RATE', 'PRICE_NETTO', 'PRICE_EXCLUSIVE'] as const) {
+      expect(sameDealRows(expected, [{ ...row, [field]: '' }])).toBe(false)
+      expect(sameDealRows(expected, [{ ...row, [field]: '   ' }])).toBe(false)
+      expect(sameDealRows(expected, [{ ...row, [field]: null }])).toBe(false)
+      expect(sameDealRows(expected, [{ ...row, [field]: false } as unknown as typeof row])).toBe(false)
+      expect(sameDealRows(expected, [{ ...row, [field]: [] } as unknown as typeof row])).toBe(false)
+    }
+  })
   it('описывает изменение суммы и добавленный товар', () => {
     const next = dealRowsFromOnec([line], lookup)
     const text = describeDealRowChanges([{ PRODUCT_NAME: 'Старый', QUANTITY: 1, PRICE: 10 }], next)

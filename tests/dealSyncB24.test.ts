@@ -20,7 +20,7 @@ describe('сохранение товарных строк сделки', () => 
       }
       throw new Error(method)
     })
-    await expect(api.syncDealRows(11, 'req', rows, { companyId: 1, currency: 'BYN' })).rejects.toThrow('response lost')
+    await expect(api.syncDealRows(11, 'req', rows, { companyId: 1, currency: 'BYN' })).rejects.toThrow('synchronization requires review')
     expect(await api.syncDealRows(11, 'req', rows, { companyId: 1, currency: 'BYN' })).toBe('same')
     expect(writes).toBe(1)
     expect(await api.syncDealRows(11, 'other', rows, { companyId: 1, currency: 'BYN' })).toBe('skip')

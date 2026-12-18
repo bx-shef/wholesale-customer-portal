@@ -134,10 +134,9 @@ export async function reconcileDeal(
       if (current === null) return 'skip'
     }
     else {
-      // CRM могла принять запись до потери ответа, а затем измениться. Не теряем событие.
-      const message = pending.confirmed ? pending.text : neutralizeBb(`Попытка синхронизации товаров с 1С: результат прежней записи не подтверждён; текущий состав будет сверен заново. ${pending.marker}`)
-      save({ ...pending, text: message, confirmed: true })
-      queueConfirmedComment(db, order.id, { ...pending, text: message, confirmed: true })
+      // Неизвестный результат предыдущей записи нельзя заменять новыми товарами без сверки.
+      if (!pending.confirmed) throw new DealRowsMismatchError('Previous CRM write was not confirmed')
+      queueConfirmedComment(db, order.id, pending)
     }
   }
   const amount = await api.dealAmountForSync(order.dealId, order.requestId, order)

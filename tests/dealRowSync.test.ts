@@ -212,7 +212,7 @@ describe('потерянный ответ на запись в реальную 
       throw new Error(method)
     })
     const order = { id: 30, dealId: 68408, requestId: 'request', companyId: 1, currency: 'BYN' }
-    await expect(reconcileDeal(db, api, order, desired)).rejects.toThrow('lost')
+    await expect(reconcileDeal(db, api, order, desired)).rejects.toThrow('synchronization requires review')
     expect(await reconcileDeal(db, api, order, desired)).toBe('same')
     await deliverConfirmedComment(db, api, order)
     expect(writes).toBe(1)
@@ -302,7 +302,7 @@ describe('расхождение только суммы сделки', () => {
 })
 
 describe('новые данные 1С после потерянного ответа', () => {
-  it('не записывает прежний состав повторно перед свежим', async () => {
+  it('не перезаписывает товары при неподтверждённом результате прежней записи', async () => {
     const db = new DatabaseSync(':memory:')
     db.exec('CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)')
     const oldRows = [{ ...desired[0]!, QUANTITY: 1 }]
@@ -318,8 +318,8 @@ describe('новые данные 1С после потерянного отве
       commentDealSync: async () => {},
     }
     db.prepare('INSERT INTO app_state VALUES (?, ?, ?)').run('deal-rows-sync:30', JSON.stringify({ marker: 'old', text: 'old', rows: oldRows }), 'now')
-    await reconcileDeal(db, api, { id: 30, dealId: 68408, requestId: 'request', companyId: 1, currency: 'BYN' }, desired)
-    expect(writes).toEqual([desired])
+    await expect(reconcileDeal(db, api, { id: 30, dealId: 68408, requestId: 'request', companyId: 1, currency: 'BYN' }, desired)).rejects.toThrow('Previous CRM write was not confirmed')
+    expect(writes).toEqual([])
     db.close()
   })
 })
