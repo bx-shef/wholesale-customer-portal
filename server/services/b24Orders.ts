@@ -172,6 +172,21 @@ export function createB24Orders(rawCall: B24Call, opts: B24OrdersOptions = {}) {
     }
   }
 
+  const getMeasures = cached(async () => {
+    const measures: Array<{ ID?: string | number, CODE?: string | number, SYMBOL_RUS?: string, MEASURE_TITLE?: string }> = []
+    let previous = 0
+    for (let start = 0; start < 10000; start += 50) {
+      const page = await call('crm.measure.list', { order: { ID: 'ASC' }, select: ['ID', 'CODE', 'SYMBOL_RUS', 'MEASURE_TITLE'], start }) as typeof measures
+      if (!Array.isArray(page)) throw new Error('CRM measures unavailable')
+      measures.push(...page)
+      if (page.length < 50) break
+      const last = Number(page[page.length - 1]?.ID)
+      if (!Number.isSafeInteger(last) || last <= previous || start + 50 >= 10000) throw new Error('CRM measures pagination invalid')
+      previous = last
+    }
+    return measures
+  })
+
   /** Строки товаров сделки «название, количество, цена» по порядку — отпечаток для поиска копии. */
   const rowsOf = async (dealId: number) => {
     const rows = await call('crm.deal.productrows.get', { id: dealId }) as { PRODUCT_NAME?: string, QUANTITY?: number | string, PRICE?: number | string }[]
@@ -464,6 +479,31 @@ export function createB24Orders(rawCall: B24Call, opts: B24OrdersOptions = {}) {
       const amount = Number(deal.opportunity)
       if (!Number.isFinite(amount) || amount < 0) throw new Error('CRM amount is invalid')
       return amount
+    },
+
+    /** Перед записью подбираем код единицы по справочнику CRM; неоднозначные значения не угадываем. */
+    async prepareDealRowsForSync(rows: SyncedDealRow[]): Promise<SyncedDealRow[]> {
+      if (!rows.length) return rows
+      if (rows.every(row => row.MEASURE_CODE !== undefined)) {
+        if (rows.some(row => !Number.isSafeInteger(row.MEASURE_CODE) || row.MEASURE_CODE! <= 0 || !row.MEASURE_NAME.trim())) throw new Error('CRM measure code is invalid')
+        return rows
+      }
+      const measures = await getMeasures()
+      const normalize = (v: unknown) => typeof v === 'string' ? v.trim().toLocaleLowerCase('ru-RU') : ''
+      return rows.map((row) => {
+        if (row.MEASURE_CODE !== undefined) {
+          if (!Number.isSafeInteger(row.MEASURE_CODE) || row.MEASURE_CODE <= 0 || !row.MEASURE_NAME.trim()) throw new Error('CRM measure code is invalid')
+          return row
+        }
+        const name = normalize(row.MEASURE_NAME)
+        const matches = measures.filter(m => name && [normalize(m.SYMBOL_RUS), normalize(m.MEASURE_TITLE)].includes(name))
+        if (matches.some(m => !Number.isSafeInteger(Number(m.CODE)) || Number(m.CODE) <= 0)) throw new Error('CRM measure code is invalid')
+        const codes = new Set(matches.map(m => Number(m.CODE)))
+        if (codes.size !== 1) throw new Error('CRM measure is missing or ambiguous')
+        const canonical = matches.find(m => typeof m.SYMBOL_RUS === 'string' && m.SYMBOL_RUS.trim())?.SYMBOL_RUS?.trim()
+        if (!canonical) throw new Error('CRM measure name unavailable')
+        return { ...row, MEASURE_CODE: [...codes][0]!, MEASURE_NAME: canonical }
+      })
     },
 
     async dealRowsWriteSafe(dealId: number, requestId: string, expected: { companyId: number, currency: string }): Promise<boolean | null> {
