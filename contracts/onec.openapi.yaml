@@ -1397,6 +1397,16 @@ components:
           pattern: ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$
         externalId:
           type: string
+        clientGuid:
+          type: string
+          pattern: ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$
+        reserveReadComplete:
+          type: boolean
+        documentVersion:
+          type: string
+          minLength: 1
+        statusUncertain:
+          type: boolean
         number:
           type: string
           minLength: 1
@@ -1502,6 +1512,16 @@ components:
                 pattern: ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$
               externalId:
                 type: string
+              clientGuid:
+                type: string
+                pattern: ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$
+              reserveReadComplete:
+                type: boolean
+              documentVersion:
+                type: string
+                minLength: 1
+              statusUncertain:
+                type: boolean
               number:
                 type: string
                 minLength: 1

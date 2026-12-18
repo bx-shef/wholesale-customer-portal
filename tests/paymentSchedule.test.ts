@@ -45,6 +45,15 @@ describe('этапы графика оплаты заказа по соглаш�
   })
 })
 
+// Тестовые ответы завершаются пустой страницей; один сценарий содержит строку на второй.
+const paged = (fetch: typeof globalThis.fetch): typeof globalThis.fetch => async (input, init) => {
+  const url = new URL(String(input))
+  const skip = Number(url.searchParams.get('$skip') ?? 0)
+  const special = decodeURIComponent(url.pathname).endsWith('Document_РеализацияТоваровУслуг_Товары') && skip === 5000
+  if (skip > 0 && !special) return Response.json({ value: [] })
+  return fetch(input, init)
+}
+
 describe('дата платежа по остатку из 1С', () => {
   it('самая поздняя дата по заказу; пустая дата 1С — не дата', () => {
     expect(latestPaymentDay([
@@ -65,8 +74,18 @@ describe('дата платежа по остатку из 1С', () => {
       if (url.includes('ЗаказКлиента eq')) return Response.json({ 'odata.error': { message: { value: 'Сегмент пути ЗаказКлиента не найден!' } } }, { status: 400 })
       return Response.json({ value: [{ Ref_Key: G(90), Posted: true, DeletionMark: false }] })
     }
-    const client = new ODataClient({ baseUrl: 'https://x/b/odata/standard.odata', auth: { kind: 'bearer', token: 't' }, fetch })
+    const client = new ODataClient({ baseUrl: 'https://x/b/odata/standard.odata', auth: { kind: 'bearer', token: 't' }, fetch: paged(fetch) })
     expect(await readPaymentDue(client, [G(1)])).toEqual(new Map([[G(1), '2027-01-15']]))
+  })
+
+  it('не подставляет дату заказа, если реализация из этапа оплаты отсутствует', async () => {
+    const fetch: typeof globalThis.fetch = async (u) => {
+      const url = decodeURIComponent(String(u))
+      if (url.includes('Document_РеализацияТоваровУслуг_ЭтапыГрафикаОплаты')) return Response.json({ value: [{ Ref_Key: G(90), Заказ: G(1), ДатаПлатежа: '2027-01-15T00:00:00' }] })
+      return Response.json({ value: [] })
+    }
+    const client = new ODataClient({ baseUrl: 'https://x/b/odata/standard.odata', auth: { kind: 'bearer', token: 't' }, fetch: paged(fetch) })
+    await expect(readPaymentDue(client, [G(1)])).rejects.toThrow('payment document missing')
   })
 
   it('не подменяет результат при сетевой ошибке чтения шапки', async () => {
@@ -75,7 +94,7 @@ describe('дата платежа по остатку из 1С', () => {
       if (url.includes('ЗаказКлиента eq')) throw new Error('network')
       return Response.json({ value: [] })
     }
-    const client = new ODataClient({ baseUrl: 'https://x/b/odata/standard.odata', auth: { kind: 'bearer', token: 't' }, fetch })
+    const client = new ODataClient({ baseUrl: 'https://x/b/odata/standard.odata', auth: { kind: 'bearer', token: 't' }, fetch: paged(fetch) })
     await expect(readPaymentDue(client, [G(1)])).rejects.toThrow()
   })
 
@@ -97,7 +116,7 @@ describe('дата платежа по остатку из 1С', () => {
       ] })
       return Response.json({ value: [] })
     }
-    const client = new ODataClient({ baseUrl: 'https://x/b/odata/standard.odata', auth: { kind: 'bearer', token: 't' }, fetch })
+    const client = new ODataClient({ baseUrl: 'https://x/b/odata/standard.odata', auth: { kind: 'bearer', token: 't' }, fetch: paged(fetch) })
     expect(await readPaymentDue(client, [G(1)])).toEqual(new Map([[G(1), null]]))
   })
   it.each([true, false])('не подставляет дату при неоднозначной реализации, есть явный этап: %s', async (hasExplicit) => {
@@ -123,7 +142,7 @@ describe('дата платежа по остатку из 1С', () => {
         { Ref_Key: G(2), ДатаПлатежа: '2027-01-05T00:00:00' },
       ] })
     }
-    const client = new ODataClient({ baseUrl: 'https://x/b/odata/standard.odata', auth: { kind: 'bearer', token: 't' }, fetch })
+    const client = new ODataClient({ baseUrl: 'https://x/b/odata/standard.odata', auth: { kind: 'bearer', token: 't' }, fetch: paged(fetch) })
     expect(await readPaymentDue(client, [G(1), G(2)])).toEqual(new Map([[G(1), null], [G(2), null]]))
   })
   it('находит неоднозначную реализацию по товару, если заказ шапки вне выборки', async () => {
@@ -142,7 +161,7 @@ describe('дата платежа по остатку из 1С', () => {
       ] : [] })
       return Response.json({ value: [{ Ref_Key: G(2), ДатаПлатежа: '2027-01-05T00:00:00' }] })
     }
-    const client = new ODataClient({ baseUrl: 'https://x/b/odata/standard.odata', auth: { kind: 'bearer', token: 't' }, fetch })
+    const client = new ODataClient({ baseUrl: 'https://x/b/odata/standard.odata', auth: { kind: 'bearer', token: 't' }, fetch: paged(fetch) })
     expect(await readPaymentDue(client, [G(2)])).toEqual(new Map([[G(2), null]]))
   })
   it('дата берётся из этапа реализации, если заказ указан только в шапке', async () => {
@@ -173,7 +192,7 @@ describe('дата платежа по остатку из 1С', () => {
       }
       return Response.json({ value: [] })
     }
-    const client = new ODataClient({ baseUrl: 'https://x/b/odata/standard.odata', auth: { kind: 'bearer', token: 't' }, fetch })
+    const client = new ODataClient({ baseUrl: 'https://x/b/odata/standard.odata', auth: { kind: 'bearer', token: 't' }, fetch: paged(fetch) })
     expect(await readPaymentDue(client, [G(1)])).toEqual(new Map([[G(1), '2027-01-15']]))
   })
   it('реализация главнее заказа; без реализации — этапы заказа', async () => {
@@ -189,14 +208,14 @@ describe('дата платежа по остатку из 1С', () => {
           { Ref_Key: G(91), Заказ: G(1), ДатаПлатежа: '2027-03-01T00:00:00' },
           { Ref_Key: G(92), Заказ: G(2), ДатаПлатежа: '2027-03-01T00:00:00' },
         ],
-        Document_РеализацияТоваровУслуг: [{ Ref_Key: G(90), Posted: true, DeletionMark: false }, { Ref_Key: G(91), Posted: true, DeletionMark: true }, { Ref_Key: G(92), Posted: false, DeletionMark: false }],
+        Document_РеализацияТоваровУслуг: [{ Ref_Key: G(90), ЗаказКлиента: G(1), Posted: true, DeletionMark: false }, { Ref_Key: G(91), ЗаказКлиента: G(1), Posted: true, DeletionMark: true }, { Ref_Key: G(92), ЗаказКлиента: G(2), Posted: false, DeletionMark: false }],
         Document_ЗаказКлиента_ЭтапыГрафикаОплаты: [{ Ref_Key: G(2), ДатаПлатежа: '2026-12-20T00:00:00' }],
       }
       return Response.json({ value: data[set] ?? [] })
     }
-    const client = new ODataClient({ baseUrl: 'https://x/b/odata/standard.odata', auth: { kind: 'bearer', token: 't' }, fetch })
+    const client = new ODataClient({ baseUrl: 'https://x/b/odata/standard.odata', auth: { kind: 'bearer', token: 't' }, fetch: paged(fetch) })
     expect(await readPaymentDue(client, [G(1), G(2)])).toEqual(new Map([[G(1), '2026-12-30'], [G(2), '2026-12-20']]))
-    expect(asked).toEqual(['Document_РеализацияТоваровУслуг_ЭтапыГрафикаОплаты', 'Document_РеализацияТоваровУслуг', 'Document_РеализацияТоваровУслуг', 'Document_РеализацияТоваровУслуг_Товары', 'Document_РеализацияТоваровУслуг', 'Document_РеализацияТоваровУслуг_Товары', 'Document_РеализацияТоваровУслуг_ЭтапыГрафикаОплаты', 'Document_ЗаказКлиента_ЭтапыГрафикаОплаты'])
+    expect(asked).toEqual(['Document_РеализацияТоваровУслуг_ЭтапыГрафикаОплаты', 'Document_РеализацияТоваровУслуг', 'Document_РеализацияТоваровУслуг', 'Document_РеализацияТоваровУслуг_Товары', 'Document_РеализацияТоваровУслуг_Товары', 'Document_РеализацияТоваровУслуг_ЭтапыГрафикаОплаты', 'Document_ЗаказКлиента_ЭтапыГрафикаОплаты'])
     expect(await readPaymentDue(client, [])).toEqual(new Map())
   })
 })

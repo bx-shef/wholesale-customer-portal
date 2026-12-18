@@ -1,3 +1,5 @@
+import { lineAmounts } from './vat'
+
 /**
  * Состав заказа после правок менеджера в 1С (задача 2797, ТЗ клиента 20.11, задание 4): строки
  * заказа 1С против строк заявки ЛК. Чистые функции — и для «Моих заявок», и для комментария в
@@ -87,6 +89,15 @@ export function mergeOrderLines(items: RequestLine[], onec: OnecLine[], names: (
     out.push({ guid: k, name: n?.name || 'Товар из заказа', sku: n?.sku ?? '', unit: n?.unit ?? '', qty: o.qty, price: o.price, total: o.total, change: 'added', reservedQty: o.reservedQty, wasQty: null, wasPrice: null })
   }
   return out
+}
+
+/** Итог отдельной позиции мог измениться из-за скидки при прежних цене и количестве. */
+export function hasLineTotalChanges(items: RequestLine[], lines: ShownLine[]): boolean {
+  return lines.some((line) => {
+    const original = items.find(item => item.guid.toLowerCase() === line.guid)
+    if (!original || original.vatRate === undefined || line.change !== 'same') return false
+    return Math.round(line.total * 100) !== Math.round(lineAmounts(original.price, original.qty, original.vatRate).total * 100)
+  })
 }
 
 /** Есть ли отличия заказа 1С от заявки — для подписи «Состав изменён менеджером». */

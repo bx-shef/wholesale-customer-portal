@@ -15,7 +15,7 @@ import type { CatalogPage, ClientsPage, ClientT, ImageFileT, OrderCreated, Order
 import { pageOfSorted, sortSnapshot, stampByVersion, type SortedSnapshot, type VersionMark } from '../utils/odataSnapshot'
 import { OnecError, type ListParams } from './onec'
 import type { ODataClient } from './onecOdata'
-import { createOdataOrder, readOrderStatuses } from './onecOdataOrders'
+import { createOdataOrder, readCompleteOrderLines, readOrderStatuses } from './onecOdataOrders'
 import { readTrips, type TripStats } from './onecOdataTrips'
 import { checkedClients, mapClients, readClientSources, readClientSourcesFor, type ClientStats, emptyClientStats } from './onecOdataClients'
 
@@ -181,6 +181,24 @@ export class OdataOnec {
     return createOdataOrder(this.client, input, { warehouseNames: this.options.warehouseNames ?? [], enabled: this.options.ordersEnabled === true, now: this.options.now?.() })
   }
 
+  /** Прямое чтение перед записью в CRM, без кэшированного снимка статусов. */
+  completeOrderLines(orderGuid: string, expected: { orderId: number, dealId: number, clientGuid: string, currency: string, status?: string, documentVersion?: string }): Promise<NonNullable<OrderStatusRowT['lines']>> {
+    return readCompleteOrderLines(this.client, orderGuid, expected)
+  }
+  /** Повторно читаем один заказ вне временного окна, включая актуальный рейс. */
+  async refreshOrderStatus(orderGuid: string): Promise<OrderStatusRowT | null> {
+    const found = await readOrderStatuses(this.client, this.options.now?.() ?? new Date(), orderGuid)
+    if (found.length !== 1 || found[0]!.row.orderGuid.toLowerCase() !== orderGuid.toLowerCase()) return null
+    const row = found[0]!.row
+    if (this.options.tripsEnabled) {
+      let latest: { guid: string, at: string } | undefined
+      for (const trip of (await this.tripsSnapshot()).rows) {
+        if (!trip.deleted && trip.orders.some(o => o.orderGuid.toLowerCase() === orderGuid.toLowerCase()) && (!latest || trip.plannedStart > latest.at)) latest = { guid: trip.guid, at: trip.plannedStart }
+      }
+      row.tripGuid = latest?.guid ?? null
+    }
+    return row
+  }
   /** Статусы заказов ЛК (§2.7): момент — по версии документа. */
   async orderStatus(params: ListParams = {}): Promise<z.infer<typeof OrderStatusPage>> {
     const all = await this.snapshot('orders', async () => {

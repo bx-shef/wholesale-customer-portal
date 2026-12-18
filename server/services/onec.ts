@@ -35,6 +35,18 @@ export class OnecError extends Error {
   }
 }
 
+/** Подтверждённая пометка удаления заказа без разрешения менять его товары. */
+export class OnecDeletedOrderError extends OnecError {
+  constructor() { super('contract', '1C order is deleted') }
+}
+
+/** Подтверждённая выдача через кассу: строки нельзя трактовать как обычную отмену. */
+export class OnecCashReceiptError extends OnecError {
+  constructor(readonly lines: NonNullable<import('../../shared/onec/schemas').OrderStatusRowT['lines']>) {
+    super('contract', '1C cash receipt order requires review')
+  }
+}
+
 export interface OnecLogEntry {
   method: string
   path: string
@@ -226,7 +238,7 @@ export class OnecClient {
  * `stockIsSnapshot` — остатки приходят снимком целиком: чего нет в снимке, того на складе нет.
  * `unsupportedFlows` — потоки, которых у этого транспорта нет: их не запускают и не ждут.
  */
-export type OnecApi = Pick<OnecClient, 'clients' | 'clientByGuid' | 'catalog' | 'prices' | 'stock' | 'createOrder' | 'image' | 'deliverySchedule' | 'trips' | 'orderStatus'> & { readonly stockIsSnapshot?: boolean, readonly unsupportedFlows?: readonly string[] }
+export type OnecApi = Pick<OnecClient, 'clients' | 'clientByGuid' | 'catalog' | 'prices' | 'stock' | 'createOrder' | 'image' | 'deliverySchedule' | 'trips' | 'orderStatus'> & { readonly stockIsSnapshot?: boolean, readonly unsupportedFlows?: readonly string[], refreshOrderStatus?: (orderGuid: string) => Promise<import('../../shared/onec/schemas').OrderStatusRowT | null>, completeOrderLines?: (orderGuid: string, expected: { orderId: number, dealId: number, clientGuid: string, currency: string, status?: string, documentVersion?: string }) => Promise<NonNullable<import('../../shared/onec/schemas').OrderStatusRowT['lines']>> }
 
 /** Все страницы списка подряд — для синхронизации по курсору. */
 export async function collectPages<T>(

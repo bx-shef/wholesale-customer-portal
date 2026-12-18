@@ -16,10 +16,10 @@ import { createHash } from 'node:crypto'
 import { reserveQuantities } from '../../shared/orderReserve'
 import { OrderCreated, OrderRequest, type OrderStatusRowT, type OrderStatusT } from '../../shared/onec/schemas'
 import type { z } from 'zod'
-import { OnecError } from './onec'
+import { OnecCashReceiptError, OnecDeletedOrderError, OnecError } from './onec'
 import { lineAmounts, sumMoney } from '../../shared/vat'
-import { assertGuid, EMPTY_REF, ONEC_TZ, orFilters, type ODataClient } from './onecOdata'
-import { addressGuid, agreementActive, listAll, type ContactRow } from './onecOdataClients'
+import { assertGuid, currencyCode, EMPTY_REF, ODATA_MAX_PAGES, ODATA_PAGE, ONEC_TZ, orFilters, type ODataClient } from './onecOdata'
+import { addressGuid, agreementActive, type ContactRow } from './onecOdataClients'
 
 export const ORDER_SET = 'Document_ЗаказКлиента'
 /** Префикс номера заявки ЛК в `НомерПоДаннымКлиента`: по нему ЛК находит свои заказы. */
@@ -266,6 +266,8 @@ export function orderStatusRow(d: OrderDocRow, changedAt: string, state?: string
   return {
     orderGuid: d.Ref_Key.toLowerCase(),
     externalId: mark.slice(ORDER_MARK.length),
+    ...(ref(d.Партнер_Key) ? { clientGuid: ref(d.Партнер_Key)! } : {}),
+    ...(d.DataVersion ? { documentVersion: d.DataVersion } : {}),
     number: (d.Number ?? '').trim() || d.Ref_Key,
     status,
     shipmentDate: ship,
@@ -305,7 +307,7 @@ export async function resolveOrderRefs(client: ODataClient, o: z.infer<typeof Or
   }
   if (!warehouse) throw new OnecError('contract', '1C OData order: warehouse not found')
   const p = await one<{ ЗонаДоставки_Key?: string, ОсновнойМенеджер_Key?: string }>(client, 'Catalog_Партнеры', `Ref_Key eq guid'${partner}'`, 'Ref_Key,ЗонаДоставки_Key,ОсновнойМенеджер_Key')
-  const contacts = await listAll<ContactRow>(client, 'Catalog_Партнеры_КонтактнаяИнформация', { $select: 'Ref_Key,LineNumber,Тип,Вид_Key,Представление,Город', $filter: `Ref_Key eq guid'${partner}'` }, 'Ref_Key,LineNumber')
+  const contacts = await readAllOrderPages<ContactRow>(client, 'Catalog_Партнеры_КонтактнаяИнформация', { $select: 'Ref_Key,LineNumber,Тип,Вид_Key,Представление,Город', $filter: `Ref_Key eq guid'${partner}'` }, 'Ref_Key,LineNumber')
   const want = assertGuid(o.deliveryAddressGuid).toLowerCase()
   const row = contacts.find(c => (c.Тип ?? '').trim() === 'Адрес' && addressGuid(partner, ref(c.Вид_Key) ?? '', `${(c.Город ?? '').trim()}|${(c.Представление ?? '').trim()}`) === want)
   if (!row) throw new OnecError('contract', '1C OData order: delivery address not found')
@@ -324,7 +326,7 @@ export async function resolveOrderRefs(client: ODataClient, o: z.infer<typeof Or
   // График оплаты — не повод не создать заказ: сбой чтения — заказ без него, 1С заполнит по соглашению сама.
   let paymentStages: AgreementPaymentStage[] = []
   try {
-    paymentStages = await client.list<AgreementPaymentStage>('Catalog_СоглашенияСКлиентами_ЭтапыГрафикаОплаты', { $select: 'Ref_Key,LineNumber,ВариантОплаты,Сдвиг,ПроцентПлатежа,ВариантОтсчета', $filter: `Ref_Key eq guid'${assertGuid(o.contractGuid)}'` })
+    paymentStages = await readAllOrderPages<AgreementPaymentStage>(client, 'Catalog_СоглашенияСКлиентами_ЭтапыГрафикаОплаты', { $select: 'Ref_Key,LineNumber,ВариантОплаты,Сдвиг,ПроцентПлатежа,ВариантОтсчета', $filter: `Ref_Key eq guid'${assertGuid(o.contractGuid)}'` }, 'Ref_Key,LineNumber')
   }
   catch (e) {
     console.warn(`[orders:odata] agreement payment stages unavailable, order without them: ${(e as Error).name}`)
@@ -375,11 +377,11 @@ export async function createOdataOrder(client: ODataClient, input: z.input<typeo
 }
 
 /** Заказы ЛК за `ORDER_STATUS_DAYS` дней с версией документа — для статусов (§2.7). */
-export async function readOrderStatuses(client: ODataClient, now: Date): Promise<Array<{ row: OrderStatusRowT, version: string }>> {
+export async function readOrderStatuses(client: ODataClient, now: Date, onlyGuid?: string): Promise<Array<{ row: OrderStatusRowT, version: string }>> {
   const since = new Date(now.getTime() - ORDER_STATUS_DAYS * 86_400_000 + 3 * 3_600_000).toISOString().slice(0, 19)
-  const docs = await listAll<OrderDocRow>(client, ORDER_SET, {
-    $select: 'Ref_Key,Number,Date,DataVersion,DeletionMark,Posted,Статус,НомерПоДаннымКлиента,ДатаОтгрузки,Комментарий',
-    $filter: `Date ge datetime'${since}' and startswith(НомерПоДаннымКлиента, '${ORDER_MARK}')`,
+  const docs = await readAllOrderPages<OrderDocRow>(client, ORDER_SET, {
+    $select: 'Ref_Key,Number,Date,DataVersion,DeletionMark,Posted,Статус,НомерПоДаннымКлиента,ДатаОтгрузки,Комментарий,Партнер_Key',
+    $filter: onlyGuid ? `Ref_Key eq guid'${assertGuid(onlyGuid)}' and startswith(НомерПоДаннымКлиента, '${ORDER_MARK}')` : `Date ge datetime'${since}' and startswith(НомерПоДаннымКлиента, '${ORDER_MARK}')`,
   })
   // Состояния заказов — один раз на прогон и только там, где они что-то меняют: проведённый,
   // не помеченный на удаление и не закрытый документом (закрытый — `shipped` и без регистра).
@@ -398,12 +400,16 @@ export async function readOrderStatuses(client: ODataClient, now: Date): Promise
   // статус уже не меняется, а цепочка на 90 днях заказов — лишняя нагрузка на 1С.
   const cutoff = new Date(now.getTime() - CLOSED_SKIP_DAYS * 86_400_000).toISOString().slice(0, 10)
   const cashTagged = (d: OrderDocRow) => /(?:^|\s)#касса(?=\s|$)/iu.test(d.Комментарий ?? '')
-  const settled = (d: OrderDocRow) => !cashTagged(d) && (d.Статус ?? '').trim() === 'Закрыт' && !!d.Date && d.Date.slice(0, 10) < cutoff
+  const settled = (d: OrderDocRow) => !onlyGuid && !cashTagged(d) && (d.Статус ?? '').trim() === 'Закрыт' && !!d.Date && d.Date.slice(0, 10) < cutoff
   const live = docs.filter(d => !d.DeletionMark && d.Posted && !settled(d))
   const keyOf = (d: OrderDocRow) => d.Ref_Key.toLowerCase()
   let cancelled = new Set<string>()
+  const cancellationCandidates = live.filter(d => (d.Статус ?? '').trim() === 'Закрыт' || states?.get(keyOf(d)) === 'Закрыт').map(keyOf)
+  const cancellationSeen = new Set<string>()
+  let cancellationReadComplete = false
   try {
-    cancelled = await readAllLinesCancelled(client, live.filter(d => (d.Статус ?? '').trim() === 'Закрыт' || states?.get(keyOf(d)) === 'Закрыт').map(keyOf))
+    cancelled = await readAllLinesCancelled(client, cancellationCandidates, cancellationSeen)
+    cancellationReadComplete = true
   }
   catch (e) {
     console.warn(`[orders:odata] order lines cancel flag unavailable, rule skipped: ${(e as Error).name}`)
@@ -412,6 +418,7 @@ export async function readOrderStatuses(client: ODataClient, now: Date): Promise
   // отгрузке и после, и «точно приедет» (кандидаты — состояние «Готов к закрытию» или документ
   // «К выполнению»; без регистра — не подтверждаем). Сбой не роняет статусы.
   let shipping: Shipping = { confirmed: new Set(), trips: new Map() }
+  let shippingFailed = false
   const confirmable = new Set(states ? live.filter(d => STATE_READY.has(states?.get(keyOf(d)) ?? '') || ORDER_IN_WORK.has((d.Статус ?? '').trim())).map(keyOf) : [])
   const tripCandidates = live.filter((d) => {
     if (cancelled.has(keyOf(d))) return false
@@ -423,6 +430,7 @@ export async function readOrderStatuses(client: ODataClient, now: Date): Promise
   }
   catch (e) {
     // Без текста ошибки: в нём может быть адрес и фильтр запроса.
+    shippingFailed = true
     console.error(`[orders:odata] trips of orders unavailable: ${(e as Error).name}`)
   }
   // Состав заказов после правок менеджера (2797) — у неотменённых и ещё не закрытых давно; проводить
@@ -434,10 +442,12 @@ export async function readOrderStatuses(client: ODataClient, now: Date): Promise
   catch (e) {
     console.warn(`[orders:odata] order lines unavailable, composition unchanged: ${(e as Error).name}`)
   }
+  const reserveReadComplete = new Set<string>()
   if (lines) {
     const reserveKeys = live.filter(d => !cancelled.has(keyOf(d)) && orderStatusOf(d, states?.get(keyOf(d)), { trip: shipping.trips.get(keyOf(d)) }) === 'new').map(keyOf)
     try {
       await applyOrderReserves(client, lines, reserveKeys)
+      reserveKeys.forEach(key => reserveReadComplete.add(key))
     }
     catch (e) {
       console.warn(`[orders:odata] order reserves unavailable: ${(e as Error).name}`)
@@ -478,6 +488,9 @@ export async function readOrderStatuses(client: ODataClient, now: Date): Promise
     const k = keyOf(d)
     const row = orderStatusRow(d, `2000-01-01T00:00:00${ONEC_TZ}`, states?.get(k), { allLinesCancelled: cancelled.has(k), trip: shipping.trips.get(k) })
     if (!row) return []
+    if ((!states && !d.DeletionMark && d.Posted && !settled(d)) || (shippingFailed && tripCandidates.includes(k))) row.statusUncertain = true
+    if (!d.DeletionMark && ['shipped', 'delivered', 'cancelled'].includes(row.status)
+      && (!states || !cancellationReadComplete || (cancellationCandidates.includes(k) && !cancellationSeen.has(k)))) row.statusUncertain = true
     if (cashReceipts.has(k)) {
       row.status = 'delivered'
       row.paymentDueUncertain = true
@@ -490,13 +503,14 @@ export async function readOrderStatuses(client: ODataClient, now: Date): Promise
     }
     else if (shipped.has(k)) row.paymentDueUncertain = true
     const own = lines?.get(k)
+    if (reserveReadComplete.has(k)) row.reserveReadComplete = true
     if (own?.length) row.lines = orderLinesOf(cashReceipts.has(k) ? own.map(item => soldByReceipt(item) ? { ...item, Отменено: false, soldByCashReceipt: true } : item) : own)
     const linesKey = row.lines ? createHash('sha1').update(row.lines.map(l => `${l.itemGuid}:${l.qty}:${l.price}:${l.total}:${l.cancelled ? 1 : 0}:${l.lineNumber ?? ''}:${l.netTotal ?? ''}:${l.vatAmount ?? ''}:${l.vatRate ?? ''}:${l.reservedQty ?? ''}:${l.soldByCashReceipt ? 1 : 0}`).join('|')).digest('hex').slice(0, 12) : ''
     // Без DataVersion — пустая версия: такой заказ считается изменённым на каждом прогоне.
     // Подтверждение доставки и задание (статус, дата) — в версии через статус и дату отгрузки:
     // меняются по другим документам, а не по заказу.
     // Дата платежа — тоже в версии: её пишет проведение реализации, а не правка заказа.
-    return [{ row, version: d.DataVersion ? `${d.DataVersion}|${row.status}|${row.shipmentDate ?? ''}|${row.deliveryConfirmed ? 1 : 0}${linesKey ? `|${linesKey}` : ''}${row.paymentDue ? `|${row.paymentDue}` : ''}${row.paymentDueUncertain ? '|due-uncertain' : ''}` : '' }]
+    return [{ row, version: d.DataVersion ? `${d.DataVersion}|${row.status}|${row.shipmentDate ?? ''}|${row.deliveryConfirmed ? 1 : 0}${linesKey ? `|${linesKey}` : ''}${row.reserveReadComplete ? '|reserve-complete' : ''}${row.statusUncertain ? '|status-uncertain' : ''}${row.paymentDue ? `|${row.paymentDue}` : ''}${row.paymentDueUncertain ? '|due-uncertain' : ''}` : '' }]
   })
 }
 
@@ -520,16 +534,24 @@ export async function readPaymentDue(client: ODataClient, orders: string[]): Pro
   if (!orders.length) return new Map()
   const stages: Array<{ doc: string, key: string, ДатаПлатежа?: string }> = []
   for (const $filter of orFilters(orders.map(g => `Заказ eq ${orderRef(g)}`))) {
-    const rows = await listAll<{ Ref_Key: string, LineNumber?: string, Заказ?: string, ДатаПлатежа?: string }>(client, 'Document_РеализацияТоваровУслуг_ЭтапыГрафикаОплаты', { $select: 'Ref_Key,LineNumber,Заказ,ДатаПлатежа', $filter }, 'Ref_Key,LineNumber')
+    const rows = await readAllOrderPages<{ Ref_Key: string, LineNumber?: string, Заказ?: string, ДатаПлатежа?: string }>(client, 'Document_РеализацияТоваровУслуг_ЭтапыГрафикаОплаты', { $select: 'Ref_Key,LineNumber,Заказ,ДатаПлатежа', $filter }, 'Ref_Key,LineNumber')
     for (const r of rows) if (r.Заказ) stages.push({ doc: r.Ref_Key.toLowerCase(), key: r.Заказ.toLowerCase(), ДатаПлатежа: r.ДатаПлатежа })
   }
   // Только проведённые и не помеченные на удаление реализации: черновик или удалённая с поздней
   // датой не должны сдвинуть дату платежа.
   const live = new Set<string>()
-  for (const $filter of orFilters([...new Set(stages.map(r => r.doc))].map(g => `Ref_Key eq guid'${assertGuid(g)}'`))) {
-    const docs = await listAll<{ Ref_Key: string, Posted?: boolean, DeletionMark?: boolean }>(client, 'Document_РеализацияТоваровУслуг', { $select: 'Ref_Key,Posted,DeletionMark', $filter })
-    for (const d of docs) if (d.Posted && !d.DeletionMark) live.add(d.Ref_Key.toLowerCase())
+  const expectedStageDocs = [...new Set(stages.map(r => r.doc))]
+  const seenStageDocs = new Set<string>()
+  for (const $filter of orFilters(expectedStageDocs.map(g => `Ref_Key eq guid'${assertGuid(g)}'`))) {
+    const docs = await readAllOrderPages<{ Ref_Key: string, Posted?: boolean, DeletionMark?: boolean }>(client, 'Document_РеализацияТоваровУслуг', { $select: 'Ref_Key,Posted,DeletionMark', $filter })
+    for (const d of docs) {
+      if (!d.Ref_Key || typeof d.Posted !== 'boolean' || typeof d.DeletionMark !== 'boolean') throw new OnecError('contract', '1C payment document state unavailable')
+      const id = d.Ref_Key.toLowerCase()
+      seenStageDocs.add(id)
+      if (d.Posted && !d.DeletionMark) live.add(id)
+    }
   }
+  if (expectedStageDocs.some(id => !seenStageDocs.has(id))) throw new OnecError('contract', '1C payment document missing')
   const out: Map<string, string | null> = latestPaymentDay(stages.filter(r => live.has(r.doc)))
 
   // Пустой заказ этапа связываем с шапкой только если все товарные строки относятся к этому заказу.
@@ -545,12 +567,14 @@ export async function readPaymentDue(client: ODataClient, orders: string[]): Pro
     }
     for (const stage of stages) if (live.has(stage.doc)) remember(stage.doc, stage.key)
     for (const $filter of orFilters(orders.map(g => `ЗаказКлиента eq ${orderRef(g)}`))) {
-      const docs = await listAll<{ Ref_Key: string, ЗаказКлиента?: string, Posted?: boolean, DeletionMark?: boolean }>(
+      const docs = await readAllOrderPages<{ Ref_Key: string, ЗаказКлиента?: string, Posted?: boolean, DeletionMark?: boolean }>(
         client, 'Document_РеализацияТоваровУслуг',
         { $select: 'Ref_Key,ЗаказКлиента,Posted,DeletionMark', $filter },
       )
       for (const d of docs) {
+        if (!d.Ref_Key || typeof d.Posted !== 'boolean' || typeof d.DeletionMark !== 'boolean') throw new OnecError('contract', '1C payment document state unavailable')
         const order = ref(d.ЗаказКлиента)
+        if (!order) throw new OnecError('contract', '1C payment document order unavailable')
         const doc = d.Ref_Key.toLowerCase()
         if (d.Posted && !d.DeletionMark && order && requested.has(order)) {
           headers.set(doc, order)
@@ -558,32 +582,36 @@ export async function readPaymentDue(client: ODataClient, orders: string[]): Pro
         }
       }
       // В общей реализации заказ может быть указан в товаре, а шапка относится к другому заказу.
-      const goods = await listAll<{ Ref_Key: string, LineNumber?: string, ЗаказКлиента?: string }>(
+      const goods = await readAllOrderPages<{ Ref_Key: string, LineNumber?: string, ЗаказКлиента?: string }>(
         client, 'Document_РеализацияТоваровУслуг_Товары',
         { $select: 'Ref_Key,LineNumber,ЗаказКлиента', $filter }, 'Ref_Key,LineNumber',
       )
       for (const item of goods) remember(item.Ref_Key.toLowerCase(), ref(item.ЗаказКлиента))
     }
     const missingHeaders = [...involved.keys()].filter(doc => !headers.has(doc))
+    const seenHeaders = new Set<string>()
     for (const $filter of orFilters(missingHeaders.map(g => `Ref_Key eq guid'${assertGuid(g)}'`))) {
-      const docs = await listAll<{ Ref_Key: string, ЗаказКлиента?: string, Posted?: boolean, DeletionMark?: boolean }>(
+      const docs = await readAllOrderPages<{ Ref_Key: string, ЗаказКлиента?: string, Posted?: boolean, DeletionMark?: boolean }>(
         client, 'Document_РеализацияТоваровУслуг',
         { $select: 'Ref_Key,ЗаказКлиента,Posted,DeletionMark', $filter },
       )
       for (const d of docs) {
-        if (!d.Posted || d.DeletionMark) continue
+        if (!d.Ref_Key || typeof d.Posted !== 'boolean' || typeof d.DeletionMark !== 'boolean') throw new OnecError('contract', '1C payment document state unavailable')
         const doc = d.Ref_Key.toLowerCase()
+        seenHeaders.add(doc)
+        if (!d.Posted || d.DeletionMark) continue
         const order = ref(d.ЗаказКлиента)
         headers.set(doc, order)
         remember(doc, order)
       }
     }
+    if (missingHeaders.some(id => !seenHeaders.has(id))) throw new OnecError('contract', '1C payment document missing')
     const valid = new Set<string>()
     const mixed = new Set<string>()
 
     const headerStages: Array<{ doc: string, key: string | null, ДатаПлатежа?: string }> = []
     for (const $filter of orFilters([...headers.keys()].map(g => `Ref_Key eq guid'${assertGuid(g)}'`))) {
-      const items = await listAll<{ Ref_Key: string, LineNumber?: string, ЗаказКлиента?: string, ЗаказКлиента_Type?: string }>(
+      const items = await readAllOrderPages<{ Ref_Key: string, LineNumber?: string, ЗаказКлиента?: string, ЗаказКлиента_Type?: string }>(
         client, 'Document_РеализацияТоваровУслуг_Товары',
         { $select: 'Ref_Key,LineNumber,ЗаказКлиента,ЗаказКлиента_Type', $filter }, 'Ref_Key,LineNumber',
       )
@@ -596,7 +624,7 @@ export async function readPaymentDue(client: ODataClient, orders: string[]): Pro
         if (itemOrder === order && item.ЗаказКлиента_Type === 'StandardODATA.Document_ЗаказКлиента') valid.add(doc)
         else mixed.add(doc)
       }
-      const rows = await listAll<{ Ref_Key: string, LineNumber?: string, Заказ?: string, ДатаПлатежа?: string }>(
+      const rows = await readAllOrderPages<{ Ref_Key: string, LineNumber?: string, Заказ?: string, ДатаПлатежа?: string }>(
         client, 'Document_РеализацияТоваровУслуг_ЭтапыГрафикаОплаты',
         { $select: 'Ref_Key,LineNumber,Заказ,ДатаПлатежа', $filter }, 'Ref_Key,LineNumber',
       )
@@ -634,7 +662,7 @@ export async function readPaymentDue(client: ODataClient, orders: string[]): Pro
   const rest = orders.filter(g => !out.has(g) && !uncertain.has(g.toLowerCase()))
   const own: Array<{ key: string, ДатаПлатежа?: string }> = []
   for (const $filter of orFilters(rest.map(g => `Ref_Key eq guid'${assertGuid(g)}'`))) {
-    const rows = await listAll<{ Ref_Key: string, LineNumber?: string, ДатаПлатежа?: string }>(client, 'Document_ЗаказКлиента_ЭтапыГрафикаОплаты', { $select: 'Ref_Key,LineNumber,ДатаПлатежа', $filter }, 'Ref_Key,LineNumber')
+    const rows = await readAllOrderPages<{ Ref_Key: string, LineNumber?: string, ДатаПлатежа?: string }>(client, 'Document_ЗаказКлиента_ЭтапыГрафикаОплаты', { $select: 'Ref_Key,LineNumber,ДатаПлатежа', $filter }, 'Ref_Key,LineNumber')
     for (const r of rows) own.push({ key: r.Ref_Key.toLowerCase(), ДатаПлатежа: r.ДатаПлатежа })
   }
   for (const [k, v] of latestPaymentDay(own)) out.set(k, v)
@@ -645,19 +673,21 @@ export async function readPaymentDue(client: ODataClient, orders: string[]): Pro
  * Заказы, у которых в табличной части «Товары» есть строки и все отменены (`Отменено`).
  * Поля нет — 1С отвечает ошибкой на `$select`, вызывающий правило пропускает.
  */
-export async function readAllLinesCancelled(client: ODataClient, orders: string[]): Promise<Set<string>> {
-  const lines = new Map<string, { all: number, off: number }>()
+export async function readAllLinesCancelled(client: ODataClient, orders: string[], seen?: Set<string>): Promise<Set<string>> {
+  const lines = new Map<string, { all: number, off: number, invalid: boolean }>()
   for (const $filter of orFilters(orders.map(g => `Ref_Key eq guid'${assertGuid(g)}'`))) {
-    const rows = await client.list<{ Ref_Key: string, Отменено?: boolean }>('Document_ЗаказКлиента_Товары', { $select: 'Ref_Key,Отменено', $filter })
+    const rows = await readAllOrderPages<{ Ref_Key: string, Отменено?: boolean }>(client, 'Document_ЗаказКлиента_Товары', { $select: 'Ref_Key,LineNumber,Отменено', $filter }, 'Ref_Key,LineNumber')
     for (const r of rows) {
       const k = r.Ref_Key.toLowerCase()
-      const c = lines.get(k) ?? { all: 0, off: 0 }
+      const c = lines.get(k) ?? { all: 0, off: 0, invalid: false }
       c.all++
+      if (typeof r.Отменено !== 'boolean') c.invalid = true
       if (r.Отменено === true) c.off++
       lines.set(k, c)
     }
   }
-  return new Set([...lines].filter(([, c]) => c.off === c.all).map(([k]) => k))
+  for (const [key, c] of lines) if (!c.invalid) seen?.add(key)
+  return new Set([...lines].filter(([, c]) => !c.invalid && c.off === c.all).map(([k]) => k))
 }
 
 async function applyOrderReserves(client: ODataClient, lines: Map<string, OrderLineRow[]>, orders: string[]): Promise<void> {
@@ -672,7 +702,7 @@ async function applyOrderReserves(client: ODataClient, lines: Map<string, OrderL
   }
   const byOrder = new Map<string, StockRow[]>()
   for (const $filter of orFilters(orders.map(g => `ЗаказНаОтгрузку eq ${orderRef(g)}`))) {
-    const rows = await listAll<StockRow>(client, 'InformationRegister_РаспределениеЗапасов', {
+    const rows = await readAllOrderPages<StockRow>(client, 'InformationRegister_РаспределениеЗапасов', {
       $filter,
       $select: 'ЗаказНаОтгрузку,ЗаказНаОтгрузку_Type,Номенклатура_Key,Характеристика_Key,Состояние,ТипЗаписиРаспределенияЗапасов,Зарезервировано',
     }, 'ЗаказНаОтгрузку,Номенклатура_Key,Характеристика_Key,Склад,Назначение_Key,Состояние,ЗаказНаПоступление,ДатаПоступления,ЖелаемаяДатаОтгрузки,ТипЗаписиРаспределенияЗапасов')
@@ -731,7 +761,7 @@ export async function readOrderLines(client: ODataClient, orders: string[]): Pro
   for (const $filter of orFilters(orders.map(g => `Ref_Key eq guid'${assertGuid(g)}'`))) {
     let rows: OrderLineRow[]
     try {
-      rows = await listAll<OrderLineRow>(client, 'Document_ЗаказКлиента_Товары', { $select: extended ? detailed : basic, $filter }, 'Ref_Key,LineNumber')
+      rows = await readAllOrderPages<OrderLineRow>(client, 'Document_ЗаказКлиента_Товары', { $select: extended ? detailed : basic, $filter }, 'Ref_Key,LineNumber')
     }
     catch (error) {
       const missing = extended && error instanceof OnecError && error.kind === 'http' && error.status === 400
@@ -740,7 +770,7 @@ export async function readOrderLines(client: ODataClient, orders: string[]): Pro
       // Старые публикации продолжают отдавать состав без полей для обновления суммы сделки.
       extended = false
       console.warn('[orders:odata] order tax details unavailable in this publication')
-      rows = await listAll<OrderLineRow>(client, 'Document_ЗаказКлиента_Товары', { $select: basic, $filter }, 'Ref_Key,LineNumber')
+      rows = await readAllOrderPages<OrderLineRow>(client, 'Document_ЗаказКлиента_Товары', { $select: basic, $filter }, 'Ref_Key,LineNumber')
     }
     for (const row of rows) {
       const key = row.Ref_Key.toLowerCase()
@@ -753,7 +783,7 @@ export async function readOrderLines(client: ODataClient, orders: string[]): Pro
     try {
       const rates = new Map<string, number>()
       for (const $filter of orFilters(keys.map(key => `Ref_Key eq guid'${assertGuid(key)}'`))) {
-        const found = await listAll<{ Ref_Key: string, Ставка?: number, Description?: string }>(
+        const found = await readAllOrderPages<{ Ref_Key: string, Ставка?: number, Description?: string }>(
           client, 'Catalog_СтавкиНДС', { $select: 'Ref_Key,Ставка,Description', $filter },
         )
         for (const row of found) {
@@ -778,6 +808,110 @@ export async function readOrderLines(client: ODataClient, orders: string[]): Pro
   return out
 }
 
+/**
+ * Свежий полный состав конкретного заказа для синхронизации сделки.
+ * Нельзя преобразовывать повреждённую строку в нулевую или молча пропускать её.
+ */
+export async function readCompleteOrderLines(client: ODataClient, orderGuid: string, expected: { orderId: number, dealId: number, clientGuid: string, currency: string, status?: string, documentVersion?: string }): Promise<NonNullable<OrderStatusRowT['lines']>> {
+  const order = assertGuid(orderGuid).toLowerCase()
+  const readDoc = () => client.getPath<{ Ref_Key: string, DeletionMark?: boolean, СуммаДокумента?: number, DataVersion?: string, Комментарий?: string, Posted?: boolean, Статус?: string, НомерПоДаннымКлиента?: string, Партнер_Key?: string, Валюта_Key?: string, Товары?: OrderLineRow[] }>(
+    `${encodeURIComponent('Document_ЗаказКлиента')}(guid'${order}')`, 'Document_ЗаказКлиента',
+  )
+  const doc = await readDoc()
+  if (doc.Ref_Key?.toLowerCase() !== order || typeof doc.DeletionMark !== 'boolean') throw new OnecError('contract', '1C order not found or deleted')
+  if (![orderMarker(String(expected.orderId)), orderMarker(String(expected.dealId))].includes(doc.НомерПоДаннымКлиента ?? '') || ref(doc.Партнер_Key) !== expected.clientGuid.toLowerCase()) {
+    throw new OnecError('contract', '1C order does not match request or client')
+  }
+  if (!doc.DataVersion) throw new OnecError('contract', '1C document version unavailable')
+  if (expected.documentVersion && doc.DataVersion !== expected.documentVersion) throw new OnecError('contract', '1C order status version is stale')
+  if (!doc.DeletionMark && expected.status && !['new', 'sent', 'cancelled'].includes(expected.status) && doc.Posted !== true) throw new OnecError('contract', '1C order is no longer posted')
+  const currencyKey = ref(doc.Валюта_Key)
+  if (!currencyKey) throw new OnecError('contract', '1C currency unavailable')
+  const currency = await client.getPath<{ Ref_Key: string, Code?: string, Description?: string }>(`${encodeURIComponent('Catalog_Валюты')}(guid'${assertGuid(currencyKey)}')`, 'Catalog_Валюты')
+  if (currency.Ref_Key?.toLowerCase() !== currencyKey || currencyCode(currency.Code, currency.Description) !== expected.currency.toUpperCase()) throw new OnecError('contract', '1C currency differs from request')
+  if (doc.DeletionMark) {
+    const after = await readDoc()
+    if (after.Ref_Key?.toLowerCase() !== order || after.DeletionMark !== true || after.DataVersion !== doc.DataVersion) {
+      throw new OnecError('contract', '1C deleted document changed while reading')
+    }
+    throw new OnecDeletedOrderError()
+  }
+  const rows = doc.Товары
+  if (!Array.isArray(rows) || !rows.length) throw new OnecError('contract', '1C order lines unavailable or empty')
+  const keys = [...new Set(rows.map(row => ref(row.СтавкаНДС_Key)).filter((key): key is string => !!key))]
+  const rates = new Map<string, number>()
+  for (const key of keys) {
+    const rate = await client.getPath<{ Ref_Key: string, Ставка?: number, Description?: string }>(
+      `${encodeURIComponent('Catalog_СтавкиНДС')}(guid'${assertGuid(key)}')`, 'Catalog_СтавкиНДС',
+    )
+    if (rate.Ref_Key?.toLowerCase() !== key) throw new OnecError('contract', '1C tax rate mismatch')
+    const match = /(\d+(?:[.,]\d+)?)\s*%/.exec(rate.Description ?? '')
+    const value = typeof rate.Ставка === 'number' && Number.isFinite(rate.Ставка)
+      ? rate.Ставка : match ? Number(match[1]!.replace(',', '.')) : /без\s*ндс/i.test(rate.Description ?? '') ? 0 : null
+    if (value !== null && value >= 0 && value <= 100) rates.set(key, value)
+  }
+  for (const row of rows) {
+    const key = ref(row.СтавкаНДС_Key)
+    if (key && rates.has(key)) row.vatRate = rates.get(key)
+  }
+  const after = await readDoc()
+  if (after.Ref_Key?.toLowerCase() !== order || after.DeletionMark !== false || after.DataVersion !== doc.DataVersion) {
+    throw new OnecError('contract', '1C document changed while reading')
+  }
+  if (rows.some(row => !ref(row.Номенклатура_Key)
+    || typeof row.Количество !== 'number' || !Number.isFinite(row.Количество) || row.Количество < 0
+    || typeof row.Цена !== 'number' || !Number.isFinite(row.Цена) || row.Цена < 0
+    || typeof row.Отменено !== 'boolean'
+    || (row.Отменено && (typeof row.ПричинаОтмены_Key !== 'string' || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(row.ПричинаОтмены_Key)))
+    || (row.Количество === 0 && row.Отменено === false && (row.СуммаСНДС !== 0 || row.Сумма !== 0 || row.СуммаНДС !== 0))
+    || typeof row.СуммаСНДС !== 'number' || !Number.isFinite(row.СуммаСНДС)
+    || typeof row.Сумма !== 'number' || !Number.isFinite(row.Сумма)
+    || typeof row.СуммаНДС !== 'number' || !Number.isFinite(row.СуммаНДС)
+    || row.vatRate === undefined)) {
+    throw new OnecError('contract', '1C order lines incomplete')
+  }
+  const total = doc.СуммаДокумента
+  if (typeof total !== 'number' || !Number.isFinite(total) || total < 0) {
+    throw new OnecError('contract', '1C document total unavailable')
+  }
+  const activeTotal = rows.filter(row => !row.Отменено).reduce((sum, row) => sum + Math.round(row.СуммаСНДС! * 100), 0)
+  if (activeTotal !== Math.round(total * 100)) throw new OnecError('contract', '1C order rows do not match document total')
+  if (rows.every(row => row.Отменено)) {
+    if (doc.Posted !== true) throw new OnecError('contract', '1C cancelled order status is not confirmed')
+    if ((doc.Статус ?? '').trim() !== 'Закрыт') {
+      const state = (await readOrderStates(client, [order])).get(order)
+      const repeat = (await readOrderStates(client, [order])).get(order)
+      const latest = await readDoc()
+      if (state !== 'Закрыт' || repeat !== 'Закрыт' || latest.DataVersion !== doc.DataVersion || latest.DeletionMark !== false) {
+        throw new OnecError('contract', '1C cancelled order status is not confirmed')
+      }
+    }
+  }
+  if (rows.some(row => row.Отменено && ref(row.ПричинаОтмены_Key) === '28da17d6-90fb-11ea-9528-00155d008d00')) {
+    const completeCashSale = doc.Posted === true && (doc.Статус ?? '').trim() === 'Закрыт'
+      && /(?:^|\s)#касса(?=\s|$)/iu.test(doc.Комментарий ?? '') && rows.every(row => row.Отменено === true)
+    if (!completeCashSale) throw new OnecError('contract', '1C partial cash receipt requires review')
+    throw new OnecCashReceiptError(orderLinesOf(rows.map(row => ref(row.ПричинаОтмены_Key) === '28da17d6-90fb-11ea-9528-00155d008d00'
+      ? { ...row, Отменено: false, soldByCashReceipt: true } : row)))
+  }
+  if (expected.documentVersion && expected.status && ['confirmed', 'assembled', 'shipped', 'delivered'].includes(expected.status)) {
+    const currentStatus = async () => {
+      const states = await readOrderStates(client, [order])
+      const base = orderStatusOf(doc, states.get(order))
+      const confirmable = STATE_READY.has(states.get(order) ?? '') || ORDER_IN_WORK.has((doc.Статус ?? '').trim())
+      const candidate = !rows.every(row => row.Отменено) && (confirmable || base === 'assembled' || base === 'shipped')
+      const shipping = candidate ? await readShipping(client, [order], confirmable ? new Set([order]) : new Set(), states) : { trips: new Map<string, OrderTrip>() }
+      return orderStatusOf(doc, states.get(order), { allLinesCancelled: rows.every(row => row.Отменено), trip: shipping.trips.get(order) })
+    }
+    const status = await currentStatus()
+    const statusAgain = await currentStatus()
+    const latest = await readDoc()
+    if (status !== expected.status || statusAgain !== expected.status || latest.DataVersion !== doc.DataVersion || latest.DeletionMark !== false) {
+      throw new OnecError('contract', '1C order status changed while reading')
+    }
+  }
+  return orderLinesOf(rows)
+}
 /** Строки 1С → строки контракта; без товара — пропуск. */
 export function orderLinesOf(rows: OrderLineRow[]): NonNullable<OrderStatusRowT['lines']> {
   return rows.flatMap((row) => {
@@ -815,10 +949,21 @@ const orderRef = (g: string) => `cast(guid'${assertGuid(g)}', 'Document_Зака
 export async function readOrderStates(client: ODataClient, orders: string[]): Promise<Map<string, string>> {
   const out = new Map<string, string>()
   for (const $filter of orFilters(orders.map(g => `Заказ eq ${orderRef(g)}`))) {
-    const rows = await client.list<{ Заказ?: string, Состояние?: string }>('InformationRegister_СостоянияЗаказовКлиентов', { $select: 'Заказ,Состояние', $filter })
+    const rows = await readAllOrderPages<{ Заказ?: string, Состояние?: string }>(client, 'InformationRegister_СостоянияЗаказовКлиентов', { $select: 'Заказ,Состояние', $filter }, 'Заказ,Состояние')
     for (const r of rows) if (r.Заказ) out.set(r.Заказ.toLowerCase(), (r.Состояние ?? '').trim())
   }
   return out
+}
+
+/** Читаем до пустой страницы: сервер 1С может вернуть меньше запрошенного лимита. */
+async function readAllOrderPages<T>(client: ODataClient, set: string, query: Record<string, string>, orderby = 'Ref_Key'): Promise<T[]> {
+  const out: T[] = []
+  for (let page = 0; page < ODATA_MAX_PAGES; page++) {
+    const rows = await client.list<T>(set, { ...query, $orderby: orderby, $top: ODATA_PAGE, $skip: out.length }, undefined, true)
+    if (!rows.length) return out
+    out.push(...rows)
+  }
+  throw new OnecError('contract', `1C OData ${set}: order pagination did not finish`)
 }
 
 /** Итог цепочки заказ → расходный ордер → задание на перевозку. */
@@ -848,7 +993,7 @@ export async function readShipping(client: ODataClient, orders: string[], confir
   // 1. Расходные ордера по заказу — строки «Товары по распоряжениям».
   const issueOf = new Map<string, Set<string>>()
   for (const $filter of orFilters(orders.map(g => `Распоряжение eq ${orderRef(g)}`))) {
-    const rows = await client.list<{ Ref_Key: string, Распоряжение?: string }>('Document_РасходныйОрдерНаТовары_ТоварыПоРаспоряжениям', { $select: 'Ref_Key,Распоряжение', $filter })
+    const rows = await readAllOrderPages<{ Ref_Key: string, Распоряжение?: string }>(client, 'Document_РасходныйОрдерНаТовары_ТоварыПоРаспоряжениям', { $select: 'Ref_Key,LineNumber,Распоряжение', $filter }, 'Ref_Key,LineNumber')
     for (const r of rows) {
       const g = (r.Распоряжение ?? '').toLowerCase()
       if (!issueOf.has(g)) issueOf.set(g, new Set())
@@ -859,10 +1004,12 @@ export async function readShipping(client: ODataClient, orders: string[], confir
   if (!issues.length) return out
   // 2. Ордер проведён и с заданием на перевозку; «К отгрузке» — для «точно приедет».
   const tripOfIssue = new Map<string, { trip: string, ready: boolean }>()
+  const deletedIssues = new Set<string>()
   for (const $filter of orFilters(issues.map(g => `Ref_Key eq guid'${assertGuid(g)}'`))) {
-    const rows = await client.list<{ Ref_Key: string, Статус?: string, Posted?: boolean, DeletionMark?: boolean, ЗаданиеНаПеревозку_Key?: string }>('Document_РасходныйОрдерНаТовары', { $select: 'Ref_Key,Статус,Posted,DeletionMark,ЗаданиеНаПеревозку_Key', $filter })
+    const rows = await readAllOrderPages<{ Ref_Key: string, Статус?: string, Posted?: boolean, DeletionMark?: boolean, ЗаданиеНаПеревозку_Key?: string }>(client, 'Document_РасходныйОрдерНаТовары', { $select: 'Ref_Key,Статус,Posted,DeletionMark,ЗаданиеНаПеревозку_Key', $filter })
     for (const r of rows) {
       const trip = (r.ЗаданиеНаПеревозку_Key ?? '').toLowerCase()
+      if (r.DeletionMark) deletedIssues.add(r.Ref_Key.toLowerCase())
       if (r.Posted && !r.DeletionMark && trip && trip !== EMPTY_REF) tripOfIssue.set(r.Ref_Key.toLowerCase(), { trip, ready: (r.Статус ?? '').trim() === ISSUE_READY })
     }
   }
@@ -870,10 +1017,11 @@ export async function readShipping(client: ODataClient, orders: string[], confir
   if (!tripIds.length) return out
   // 3. Статус и дата задания.
   const tripState = new Map<string, { status: 'delivered' | 'shipped' | 'other', date: string | null }>()
+  const deletedTrips = new Set<string>()
   for (const $filter of orFilters(tripIds.map(g => `Ref_Key eq guid'${assertGuid(g)}'`))) {
-    const rows = await client.list<{ Ref_Key: string, Статус?: string, Date?: string, DeletionMark?: boolean }>('Document_ЗаданиеНаПеревозку', { $select: 'Ref_Key,Статус,Date,DeletionMark', $filter })
+    const rows = await readAllOrderPages<{ Ref_Key: string, Статус?: string, Date?: string, DeletionMark?: boolean }>(client, 'Document_ЗаданиеНаПеревозку', { $select: 'Ref_Key,Статус,Date,DeletionMark', $filter })
     for (const r of rows) {
-      if (r.DeletionMark) continue
+      if (r.DeletionMark) { deletedTrips.add(r.Ref_Key.toLowerCase()); continue }
       const st = (r.Статус ?? '').trim()
       // Прочие статусы («Формируется», «К погрузке») тоже помним: с ними заказ не доставлен.
       const status = st === TRIP_CLOSED ? 'delivered' : st === TRIP_SENT ? 'shipped' : 'other'
@@ -882,15 +1030,22 @@ export async function readShipping(client: ODataClient, orders: string[], confir
   }
   for (const [order, set] of issueOf) {
     const seen = new Map<string, { status: 'delivered' | 'shipped' | 'other', date: string | null }>()
+    let incomplete = false
+    let readyClosed = false
     for (const i of set) {
+      if (deletedIssues.has(i)) continue
       const link = tripOfIssue.get(i)
+      if (link && deletedTrips.has(link.trip)) continue
       const t = link && tripState.get(link.trip)
-      if (!link || !t) continue
+      if (!link || !t) { incomplete = true; continue }
       seen.set(link.trip, t)
-      if (t.status === 'delivered' && link.ready && confirmable.has(order) && STATE_READY.has(states?.get(order) ?? '')) out.confirmed.add(order)
+      if (t.status === 'delivered' && link.ready) readyClosed = true
     }
-    const trip = aggregateTrips([...seen.values()])
+    const values = [...seen.values()]
+    if (incomplete) values.push({ status: 'other', date: null })
+    const trip = aggregateTrips(values)
     if (trip) out.trips.set(order, trip)
+    if (!incomplete && trip?.status === 'delivered' && readyClosed && confirmable.has(order) && STATE_READY.has(states?.get(order) ?? '')) out.confirmed.add(order)
   }
   return out
 }

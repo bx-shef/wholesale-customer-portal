@@ -1,7 +1,7 @@
 import { nextDelivery } from '../../../shared/delivery'
 import { cityInText } from '../../utils/orders'
 import { ordersPage } from '../../../shared/orderList'
-import { hasLineChanges, mergeOrderLines } from '../../../shared/orderLines'
+import { hasLineChanges, hasLineTotalChanges, mergeOrderLines } from '../../../shared/orderLines'
 
 // «Мои заявки» — только компании из сессии, новые сверху, по вкладкам и страницам (#153). Рейс — из заданий на перевозку 1С.
 export default defineEventHandler(async (event) => {
@@ -18,7 +18,7 @@ export default defineEventHandler(async (event) => {
     // добавленных — из каталога. 1С ещё не прислала — показываем заявку как есть.
     const lines = onecLines ? mergeOrderLines(o.items, onecLines, (g) => { const it = ctx.store.item(g); return it ? { name: it.name, sku: it.sku, unit: it.unit } : undefined }) : null
     const totalChanged = onecTotal !== null && Math.round(onecTotal * 100) !== Math.round(o.total * 100)
-    const changed = !!lines && (hasLineChanges(lines) || totalChanged)
+    const changed = !!lines && (hasLineChanges(lines) || hasLineTotalChanges(o.items, lines) || totalChanged)
     const showReserve = o.status === 'new' && lines?.some(l => l.reservedQty !== undefined)
     const trip = tripGuid ? delivery.trip(tripGuid) : null
     // Заказ уже собран и в закрытом рейсе — отсечка приёма заявок не важна: ближайший день графика, включая сегодня.

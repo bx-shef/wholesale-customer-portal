@@ -4,10 +4,14 @@
  * ближайший «Заказать звонок» — делом ответственному за компанию.
  * Транспорт — `call(method, params)` (B24Hook), в тестах — подделка.
  */
+import { sameDealRows, type SyncedDealRow } from '../../shared/dealRowsFromOnec'
 import { chooseDeal, FEEDER_FUNNELS, isKeyDeal, KEY_DEAL_ORIGIN, LK_ORIGINATOR, FUNNEL_A, FUNNEL_B, initialStage, LEGACY_FUNNEL, stageByRole, stageCategory, type ClientDeal, type FunnelStage } from '../../shared/dealFunnels'
-import { neutralizeBb } from '../../shared/cart'
 import { lineAmounts, sumMoney } from '../../shared/vat'
 import { isNotFound, type B24Call } from './b24Access'
+
+export class DealRowsMismatchError extends Error {
+  override name = 'DealRowsMismatchError'
+}
 
 /** Источник сделок ЛК: по паре ORIGINATOR_ID + ORIGIN_ID повторная отправка находит уже созданную. */
 export const DEAL_ORIGINATOR = LK_ORIGINATOR
@@ -40,10 +44,7 @@ export const REASON_CANCELLED_IN_1C = 'Отменен менеджером в 1�
 export const DEAL_FIELD_PAYMENT_DUE = 'Дата последнего платежа'
 
 /** Что дописать в сделку вместе со стадией: причину отказа «из 1С» и дату платежа по остатку. */
-export interface DealExtras { cancelledIn1C?: boolean, paymentDue?: string | null, expectedOriginId?: string }
-
-/** Итог разбора копии сделки роботом клиента. */
-export type CopyResult = 'cleared' | 'none' | 'open'
+export interface DealExtras { cancelledIn1C?: boolean, paymentDue?: string | null, expectedOriginId?: string, expectedCompanyId?: number, expectedCurrency?: string, expectedStageId?: string, expectedRows?: SyncedDealRow[] }
 
 /** Окно создания копии роботом от закрытия нашей сделки (`movedTime`): робот копирует за секунды. */
 export const COPY_BEFORE_MS = 60_000
@@ -58,9 +59,21 @@ export const FUNNEL_TTL_MS = 10 * 60_000
 export interface B24OrdersOptions {
   /** Часы для кэша, в тестах — подделка. */
   now?: () => number
+  /** Сделки, которые по решению владельца нельзя изменять. */
+  protectedDealIds?: ReadonlySet<number>
 }
 
-export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
+export function createB24Orders(rawCall: B24Call, opts: B24OrdersOptions = {}) {
+  const call: B24Call = async (method, params) => {
+    const fields = params.fields && typeof params.fields === 'object' ? params.fields as Record<string, unknown> : {}
+    let dealId = 0
+    if (method === 'crm.item.update' && Number(params.entityTypeId) === 2) dealId = Number(params.id)
+    if (method === 'crm.deal.productrows.set') dealId = Number(params.id)
+    if (method === 'crm.timeline.comment.add' && String(fields.ENTITY_TYPE ?? '').toLowerCase() === 'deal') dealId = Number(fields.ENTITY_ID)
+    if (method === 'crm.activity.todo.add' && Number(params.ownerTypeId) === 2) dealId = Number(params.ownerId)
+    if (dealId && opts.protectedDealIds?.has(dealId)) throw new Error('CRM deal is protected from changes')
+    return rawCall(method, params)
+  }
   const clock = opts.now ?? Date.now
   // Кэш с TTL; ошибка не кэшируется: после правки воронок следующий вызов найдёт их заново.
   const cached = <T>(load: () => Promise<T>) => {
@@ -166,6 +179,53 @@ export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
     return { list, key: list.length ? JSON.stringify([...list].sort()) : '' }
   }
 
+  /** Закрытая сделка безопасна после окна робота, если рядом нет незавершённой копии. */
+  const rowsWriteSafe = async (dealId: number, requestId: string, expected: { companyId: number, currency: string }): Promise<boolean | null> => {
+    const deal = await getDeal(dealId)
+    if (!deal || deal.originatorId !== DEAL_ORIGINATOR || deal.originId !== requestId || Number(deal.companyId) !== expected.companyId || deal.currencyId !== expected.currency) return null
+    const semantic = String(deal.stageSemanticId ?? '')
+    if (semantic === 'P') return true
+    if (semantic !== 'S' && semantic !== 'F') return null
+    const moved = Date.parse(String(deal.movedTime ?? ''))
+    if (!Number.isFinite(moved) || clock() - moved < 60 * 60_000) return false
+    const categoryId = Number(deal.categoryId)
+    const base = stageByRole(await getStages(), categoryId, 'base')
+    if (!base) return false
+    const from = moved - COPY_BEFORE_MS
+    const to = moved + COPY_AFTER_MS
+    let previousId = 0
+    for (let start = 0; start < 10000; start += 50) {
+      const candidates = await call('crm.deal.list', {
+        filter: { COMPANY_ID: expected.companyId, CATEGORY_ID: categoryId, STAGE_ID: base.id, CLOSED: 'N', '>=DATE_CREATE': b24Time(from), '<=DATE_CREATE': b24Time(to) },
+        select: ['ID', 'COMPANY_ID', 'CATEGORY_ID', 'STAGE_ID', 'CLOSED', 'DATE_CREATE', 'OPPORTUNITY'],
+        order: { ID: 'ASC' }, start,
+      }) as Array<Record<string, unknown>>
+      if (!Array.isArray(candidates)) throw new Error('CRM copy candidates unavailable')
+      for (const row of candidates) {
+        const id = Number(row.ID)
+        const created = Date.parse(String(row.DATE_CREATE ?? ''))
+        if (!Number.isSafeInteger(id) || id <= 0 || !Number.isFinite(created)
+          || row.COMPANY_ID === undefined || row.COMPANY_ID === null || row.CATEGORY_ID === undefined || row.CATEGORY_ID === null
+          || row.STAGE_ID === undefined || row.STAGE_ID === null || row.CLOSED === undefined || row.CLOSED === null
+          || row.OPPORTUNITY === undefined || row.OPPORTUNITY === null || String(row.OPPORTUNITY).trim() === '') return false
+        if (id === dealId || Number(row.COMPANY_ID) !== expected.companyId || Number(row.CATEGORY_ID) !== categoryId || String(row.STAGE_ID) !== base.id || row.CLOSED !== 'N' || created < from || created > to) continue
+        const amount = Number(row.OPPORTUNITY)
+        if (!Number.isFinite(amount) || amount < 0 || Math.round(amount * 100) !== 0 || (await rowsOf(id)).key) return false
+      }
+      if (candidates.length < 50) {
+        const latest = await getDeal(dealId)
+        return !!latest && latest.originatorId === DEAL_ORIGINATOR && latest.originId === requestId
+          && Number(latest.companyId) === expected.companyId && latest.currencyId === expected.currency
+          && Number(latest.categoryId) === categoryId && String(latest.stageSemanticId ?? '') === semantic
+          && String(latest.movedTime ?? '') === String(deal.movedTime ?? '')
+      }
+      const lastId = Number(candidates[candidates.length - 1]?.ID)
+      if (!Number.isSafeInteger(lastId) || lastId <= previousId) return false
+      previousId = lastId
+    }
+    return false
+  }
+
   const activityStage = async (categoryId: number) => {
     const st = stageByRole(await getStages(), categoryId, 'activity')
     if (!st) throw new Error(`Deal category ${categoryId} has no stage «Проявил активность»`)
@@ -265,6 +325,7 @@ export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
         }) as { ID: string, ORIGIN_ID: string }[]
         const existing = Number(found.find(d => d.ORIGIN_ID === input.requestId)?.ID ?? 0)
         if (existing) {
+          if (opts.protectedDealIds?.has(existing)) throw new Error('CRM deal is protected from changes')
           const item = await getDeal(existing)
           const stageId = String(item?.stageId ?? '')
           const initial = initialStage(await getStages(), stageCategory(stageId))
@@ -276,7 +337,7 @@ export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
         }
         // Итог — сумма итогов строк (НДС с суммы строки, как в корзине и 1С), а не цена × количество.
         const opportunity = sumMoney(input.rows.map(r => lineAmounts(r.price, r.qty, r.vatRate).total))
-        const choice = chooseDeal(await openDeals(input.companyId), await getFunnels(), await getStages())
+        const choice = chooseDeal((await openDeals(input.companyId)).filter(deal => !opts.protectedDealIds?.has(deal.id)), await getFunnels(), await getStages())
         const stageId = await activityStage(choice.categoryId)
         // Перед записью — свежий взгляд на сделку: метку уже поставил другой источник — не трогаем её.
         const before = choice.kind === 'reuse' ? await getDeal(choice.dealId) : null
@@ -284,7 +345,9 @@ export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
         // Сделка ключа — только этой компании, своя метка `access-{companyId}` и всё ещё «Проявил активность».
         const keyFree = !!before && isKeyDeal({ originatorId: String(before.originatorId ?? ''), originId: String(before.originId ?? ''), opportunity: Number(before.opportunity ?? 0) || 0 })
           && String(before.originId) === `${KEY_DEAL_ORIGIN}${input.companyId}` && Number(before.companyId) === input.companyId && String(before.stageId) === stageId
-        const free = !!before && (!String(before.originatorId ?? '') || keyFree)
+        const existingRows = choice.kind === 'reuse' && before ? await call('crm.deal.productrows.get', { id: choice.dealId }) : null
+        // Нулевая сумма сама по себе не доказывает, что товарная часть пуста.
+        const free = !!before && (!String(before.originatorId ?? '') || keyFree) && Array.isArray(existingRows) && existingRows.length === 0
         if (choice.kind === 'reuse' && !free) console.error(`[b24] deal ${choice.dealId} already taken, creating a new one`)
         if (choice.kind === 'reuse' && free) {
           // Метка ORIGIN_ID — первым же вызовом: сбой дальше повторится на этой сделке, а не на новой.
@@ -336,18 +399,36 @@ export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
 
     /** Стадия сделки; сделки нет — null. */
     async dealStage(dealId: number): Promise<string | null> {
+      if (opts.protectedDealIds?.has(dealId)) throw new Error('CRM deal is protected from changes')
       const item = await getDeal(dealId)
       return item?.stageId ? String(item.stageId) : null
     },
 
     /** Стадия сделки и, по случаю, причина отказа «из 1С» и дата платежа — одной записью. */
     async moveDeal(dealId: number, stageId: string, extras: DealExtras = {}): Promise<void> {
-      if (extras.paymentDue) {
-        const deal = await getDeal(dealId)
-        if (!deal || deal.originatorId !== DEAL_ORIGINATOR || (extras.expectedOriginId !== undefined && deal.originId !== extras.expectedOriginId)) return
-      }
       const fields = await extraFields(extras)
       if (extras.paymentDue && !Object.values(fields).includes(extras.paymentDue)) throw new Error('Payment date field unavailable')
+      if (extras.paymentDue || extras.expectedOriginId !== undefined) {
+        const deal = await getDeal(dealId)
+        if (!deal || deal.originatorId !== DEAL_ORIGINATOR || (extras.expectedOriginId !== undefined && deal.originId !== extras.expectedOriginId)
+          || (extras.expectedCompanyId !== undefined && Number(deal.companyId) !== extras.expectedCompanyId)
+          || (extras.expectedCurrency !== undefined && deal.currencyId !== extras.expectedCurrency)
+          || (extras.expectedStageId !== undefined && deal.stageId !== extras.expectedStageId)) {
+          if (extras.expectedCompanyId !== undefined || extras.expectedStageId !== undefined) throw new Error('CRM deal identity or stage changed before update')
+          return
+        }
+      }
+      if (extras.expectedRows) {
+        const rows = await call('crm.deal.productrows.get', { id: dealId }) as SyncedDealRow[]
+        const total = extras.expectedRows.reduce((sum, row) => sum + Math.round(row.PRICE * row.QUANTITY * 100), 0)
+        const deal = await getDeal(dealId)
+        if (!Array.isArray(rows) || !sameDealRows(extras.expectedRows, rows) || !deal || deal.originatorId !== DEAL_ORIGINATOR
+          || deal.originId !== extras.expectedOriginId || Number(deal.companyId) !== extras.expectedCompanyId || deal.currencyId !== extras.expectedCurrency
+          || deal.stageId !== extras.expectedStageId || deal.isManualOpportunity !== 'N' || deal.opportunity === null || deal.opportunity === undefined
+          || String(deal.opportunity).trim() === '' || !Number.isFinite(Number(deal.opportunity)) || Math.round(Number(deal.opportunity) * 100) !== total) {
+          throw new DealRowsMismatchError('CRM rows or deal changed before stage update')
+        }
+      }
       await call('crm.item.update', { entityTypeId: 2, id: dealId, fields: { stageId, ...fields } })
     },
 
@@ -355,11 +436,13 @@ export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
      * Дата платежа по остатку в сделку без смены стадии. `written` — дата записана или уже совпадала; `skip` — сделки нет
      * или она уже не наша (метку источника сменили): больше не пишем; `nofield` — поля на портале нет.
      */
-    async setPaymentDue(dealId: number, day: string, expectedOriginId?: string): Promise<'written' | 'skip' | 'nofield'> {
+    async setPaymentDue(dealId: number, day: string, expectedOriginId?: string, expected?: { companyId: number, currency: string }): Promise<'written' | 'skip' | 'nofield'> {
+      if (opts.protectedDealIds?.has(dealId)) return 'skip'
       const fields = await extraFields({ paymentDue: day })
       if (!Object.keys(fields).length) return 'nofield'
       const deal = await getDeal(dealId)
-      if (!deal || deal.originatorId !== DEAL_ORIGINATOR || (expectedOriginId !== undefined && deal.originId !== expectedOriginId)) return 'skip'
+      if (!deal || deal.originatorId !== DEAL_ORIGINATOR || (expectedOriginId !== undefined && deal.originId !== expectedOriginId)
+        || (expected && (Number(deal.companyId) !== expected.companyId || deal.currencyId !== expected.currency))) return 'skip'
       const field = Object.keys(fields)[0]!
       // Повтор после потерянного ответа не должен снова изменять сделку и запускать её события.
       if (typeof deal[field] === 'string' && deal[field].slice(0, 10) === day) return 'written'
@@ -367,68 +450,109 @@ export function createB24Orders(call: B24Call, opts: B24OrdersOptions = {}) {
       return 'written'
     },
 
-    /**
-     * Копия закрытой сделки ЛК, которую робот клиента кладёт на «Базу клиентов» (ТЗ 08.12.2026):
-     * робот копирует и товары, а у сделки с товарами сумму считает портал — «Обнуление полей» её
-     * не обнуляет, и следующую заявку такая сделка не примет (с суммой не занимаем).
-     *
-     * Копия — открытая сделка той же компании и воронки на «Базе клиентов», без метки источника,
-     * созданная в окне закрытия нашей (`movedTime` −1 … +10 минут: робот копирует за секунды), с той
-     * же суммой и теми же товарами (название, количество, цена). Подходит ровно одна — убираем сумму,
-     * наш комментарий и товары, а в ленту копии пишем, что убрали. Две и больше — не трогаем ни одну.
-     * `open` — наша сделка ещё не закрыта (копии быть не может), `none` — копии нет или не уверены.
-     */
-    async clearRobotCopy(dealId: number): Promise<CopyResult> {
-      const own = await getDeal(dealId)
-      if (!own || String(own.originatorId ?? '') !== DEAL_ORIGINATOR) return 'none'
-      const sem = String(own.stageSemanticId ?? '')
-      if (sem !== 'S' && sem !== 'F') return 'open'
-      const moved = Date.parse(String(own.movedTime ?? ''))
-      if (Number.isNaN(moved)) return 'none'
-      const from = moved - COPY_BEFORE_MS
-      const to = moved + COPY_AFTER_MS
-      const categoryId = Number(own.categoryId)
-      const base = stageByRole(await getStages(), categoryId, 'base')
-      if (!base) return 'none'
-      const companyId = Number(own.companyId)
-      const ownSum = Math.round((Number(own.opportunity) || 0) * 100)
-      const rows = await call('crm.deal.list', {
-        filter: { COMPANY_ID: companyId, CATEGORY_ID: categoryId, STAGE_ID: base.id, CLOSED: 'N', '>=DATE_CREATE': b24Time(from), '<=DATE_CREATE': b24Time(to) },
-        select: ['ID', 'COMPANY_ID', 'CATEGORY_ID', 'STAGE_ID', 'ORIGINATOR_ID', 'OPPORTUNITY', 'COMMENTS', 'DATE_CREATE'],
-        order: { ID: 'ASC' },
-      }) as Record<string, unknown>[]
-      // Фильтр перепроверяем по ответу: портал мог его проигнорировать.
-      const candidates = rows.filter((r) => {
-        const created = Date.parse(String(r.DATE_CREATE ?? ''))
-        return Number(r.ID) !== dealId && Number(r.COMPANY_ID) === companyId && Number(r.CATEGORY_ID) === categoryId
-          && String(r.STAGE_ID) === base.id && !String(r.ORIGINATOR_ID ?? '') && ownSum > 0
-          && Math.round((Number(r.OPPORTUNITY) || 0) * 100) === ownSum && created >= from && created <= to
-      })
-      if (!candidates.length) return 'none'
-      const want = await rowsOf(dealId)
-      if (!want.key) return 'none'
-      // Без товаров, но с суммой и комментарием нашей — копия, которую прошлый круг не дочистил (сбой
-      // между шагами; сумма и комментарий уходят одним вызовом). Без нашего комментария — не наша.
-      const ownComments = String(own.comments ?? '').trim()
-      const hits: Record<string, unknown>[] = []
-      for (const c of candidates) {
-        const key = (await rowsOf(Number(c.ID))).key
-        const half = key === '' && !!ownComments && String(c.COMMENTS ?? '').trim() === ownComments
-        if (key === want.key || half) hits.push(c)
+    async dealRowsForSync(dealId: number, requestId: string, expected: { companyId: number, currency: string }): Promise<Array<{ PRODUCT_NAME?: string, QUANTITY?: number | string, PRICE?: number | string, TAX_RATE?: number | string | null }> | null> {
+      if (opts.protectedDealIds?.has(dealId)) return null
+      const deal = await getDeal(dealId)
+      if (!deal || deal.originatorId !== DEAL_ORIGINATOR || deal.originId !== requestId || Number(deal.companyId) !== expected.companyId || deal.currencyId !== expected.currency) return null
+      return await call('crm.deal.productrows.get', { id: dealId }) as Array<{ PRODUCT_NAME?: string, QUANTITY?: number | string, PRICE?: number | string, TAX_RATE?: number | string | null }>
+    },
+
+    async dealAmountForSync(dealId: number, requestId: string, expected: { companyId: number, currency: string }): Promise<number | null> {
+      const deal = await getDeal(dealId)
+      if (!deal || deal.originatorId !== DEAL_ORIGINATOR || deal.originId !== requestId || Number(deal.companyId) !== expected.companyId || deal.currencyId !== expected.currency) return null
+      if (deal.opportunity === null || deal.opportunity === undefined || String(deal.opportunity).trim() === '') throw new Error('CRM amount is unavailable')
+      const amount = Number(deal.opportunity)
+      if (!Number.isFinite(amount) || amount < 0) throw new Error('CRM amount is invalid')
+      return amount
+    },
+
+    async dealRowsWriteSafe(dealId: number, requestId: string, expected: { companyId: number, currency: string }): Promise<boolean | null> {
+      return rowsWriteSafe(dealId, requestId, expected)
+    },
+
+    async dealAutoAmountForSync(dealId: number, requestId: string, expected: { companyId: number, currency: string }): Promise<boolean> {
+      const deal = await getDeal(dealId)
+      return !!deal && deal.originatorId === DEAL_ORIGINATOR && deal.originId === requestId && Number(deal.companyId) === expected.companyId
+        && deal.currencyId === expected.currency && deal.isManualOpportunity === 'N'
+    },
+
+    /** Повтор после потери ответа на комментарий: ищем идентификатор операции в ленте. */
+    async hasDealSyncComment(dealId: number, marker: string): Promise<boolean> {
+      let previousLastId = Number.POSITIVE_INFINITY
+      for (let start = 0; ; start += 50) {
+        const rows = await call('crm.timeline.comment.list', {
+          filter: { ENTITY_ID: dealId, ENTITY_TYPE: 'deal' }, select: ['ID', 'COMMENT'], order: { ID: 'DESC' }, start,
+        }) as Array<{ ID?: number | string, COMMENT?: string }>
+        if (!Array.isArray(rows)) throw new Error('CRM comments response invalid')
+        if (rows.some(row => row.COMMENT?.includes(marker))) return true
+        if (rows.length < 50) return false
+        const lastId = Number(rows[rows.length - 1]?.ID)
+        if (!Number.isSafeInteger(lastId) || lastId <= 0 || lastId >= previousLastId) throw new Error('CRM comments pagination did not progress')
+        previousLastId = lastId
       }
-      if (hits.length !== 1) {
-        if (hits.length > 1) console.error(`[b24] deal ${dealId}: ${hits.length} robot copy candidates, none cleared`)
-        return 'none'
+    },
+    /** Заменить товары только в сделке этой заявки и подтвердить результат чтением. */
+    async syncDealRows(dealId: number, requestId: string, rows: SyncedDealRow[], expected: { companyId: number, currency: string }): Promise<'changed' | 'same' | 'skip'> {
+      if (opts.protectedDealIds?.has(dealId)) return 'skip'
+      const deal = await getDeal(dealId)
+      if (!deal || deal.originatorId !== DEAL_ORIGINATOR || deal.originId !== requestId || Number(deal.companyId) !== expected.companyId || deal.currencyId !== expected.currency) return 'skip'
+      if (deal.isManualOpportunity !== 'N') throw new DealRowsMismatchError('CRM manual amount is enabled or unknown')
+      if (deal.opportunity === null || deal.opportunity === undefined || String(deal.opportunity).trim() === '' || !Number.isFinite(Number(deal.opportunity))) throw new DealRowsMismatchError('CRM amount is unavailable')
+      const readRows = async () => await call('crm.deal.productrows.get', { id: dealId }) as Array<{
+        PRODUCT_NAME?: string
+        QUANTITY?: number | string
+        PRICE?: number | string
+        TAX_RATE?: number | string | null
+      }>
+      const before = await readRows()
+      const totalCents = rows.reduce((sum, row) => sum + Math.round(row.PRICE * row.QUANTITY * 100), 0)
+      if (sameDealRows(rows, before) && Math.round(Number(deal.opportunity) * 100) === totalCents) {
+        const confirmed = await getDeal(dealId)
+        if (!confirmed || confirmed.originatorId !== DEAL_ORIGINATOR || confirmed.originId !== requestId || Number(confirmed.companyId) !== expected.companyId || confirmed.currencyId !== expected.currency || confirmed.isManualOpportunity !== 'N'
+          || confirmed.opportunity === null || confirmed.opportunity === undefined || String(confirmed.opportunity).trim() === '' || !Number.isFinite(Number(confirmed.opportunity)) || Math.round(Number(confirmed.opportunity) * 100) !== totalCents) return 'skip'
+        return 'same'
       }
-      const c = hits[0]!
-      const id = Number(c.ID)
-      const sameComments = !!ownComments && String(c.COMMENTS ?? '').trim() === ownComments
-      // Сначала товары (пока они есть, сумму считает портал), потом сумма и комментарий.
-      await call('crm.deal.productrows.set', { id, rows: [] })
-      await call('crm.item.update', { entityTypeId: 2, id, fields: { opportunity: 0, ...(sameComments ? { comments: '' } : {}) } })
-      const list = want.list.map(([name, qty]) => `${name} — ${qty}`).join('; ')
-      await call('crm.timeline.comment.add', { fields: { ENTITY_ID: id, ENTITY_TYPE: 'deal', COMMENT: neutralizeBb(`ЛК убрал из копии закрытой сделки №${dealId} товары и сумму${sameComments ? ' и комментарий заявки' : ''}: ${list}`) } })
-      return 'cleared'
+      const beforeWrite = await getDeal(dealId)
+      if (!beforeWrite || beforeWrite.originatorId !== DEAL_ORIGINATOR || beforeWrite.originId !== requestId || Number(beforeWrite.companyId) !== expected.companyId || beforeWrite.currencyId !== expected.currency || beforeWrite.isManualOpportunity !== 'N') return 'skip'
+      if (beforeWrite.opportunity === null || beforeWrite.opportunity === undefined || String(beforeWrite.opportunity).trim() === '' || !Number.isFinite(Number(beforeWrite.opportunity))) throw new DealRowsMismatchError('CRM amount is unavailable before write')
+      if (await rowsWriteSafe(dealId, requestId, expected) !== true) return 'skip'
+      const latest = await getDeal(dealId)
+      if (!latest || latest.originatorId !== DEAL_ORIGINATOR || latest.originId !== requestId || Number(latest.companyId) !== expected.companyId || latest.currencyId !== expected.currency || latest.isManualOpportunity !== 'N' || latest.stageSemanticId !== beforeWrite.stageSemanticId || latest.movedTime !== beforeWrite.movedTime) return 'skip'
+      if (latest.opportunity === null || latest.opportunity === undefined || String(latest.opportunity).trim() === '' || !Number.isFinite(Number(latest.opportunity))) throw new DealRowsMismatchError('CRM amount is unavailable before write')
+      try {
+        if (rows.length || !sameDealRows(rows, before)) await call('crm.deal.productrows.set', { id: dealId, rows })
+        if (!rows.length) {
+          const emptyDeal = await getDeal(dealId)
+          if (!emptyDeal || emptyDeal.originatorId !== DEAL_ORIGINATOR || emptyDeal.originId !== requestId || Number(emptyDeal.companyId) !== expected.companyId || emptyDeal.currencyId !== expected.currency || emptyDeal.isManualOpportunity !== 'N') {
+            throw new DealRowsMismatchError('CRM deal identity changed after clearing rows')
+          }
+          if (await rowsWriteSafe(dealId, requestId, expected) !== true) throw new DealRowsMismatchError('CRM stage changed after clearing rows')
+          const latestEmpty = await getDeal(dealId)
+          if (!latestEmpty || latestEmpty.originatorId !== DEAL_ORIGINATOR || latestEmpty.originId !== requestId || Number(latestEmpty.companyId) !== expected.companyId || latestEmpty.currencyId !== expected.currency || latestEmpty.isManualOpportunity !== 'N' || latestEmpty.stageSemanticId !== emptyDeal.stageSemanticId || latestEmpty.movedTime !== emptyDeal.movedTime) throw new DealRowsMismatchError('CRM deal changed after clearing rows')
+          if (latestEmpty.opportunity === null || latestEmpty.opportunity === undefined || String(latestEmpty.opportunity).trim() === '' || !Number.isFinite(Number(latestEmpty.opportunity))) throw new DealRowsMismatchError('CRM amount is unavailable after clearing rows')
+          if (Math.round(Number(latestEmpty.opportunity) * 100) !== 0) await call('crm.item.update', { entityTypeId: 2, id: dealId, fields: { opportunity: 0, isManualOpportunity: 'N' } })
+        }
+        const after = await readRows()
+        const confirmed = await getDeal(dealId)
+        if (!confirmed || confirmed.originatorId !== DEAL_ORIGINATOR || confirmed.originId !== requestId || Number(confirmed.companyId) !== expected.companyId || confirmed.currencyId !== expected.currency
+          || confirmed.isManualOpportunity !== 'N' || confirmed.opportunity === null || confirmed.opportunity === undefined
+          || String(confirmed.opportunity).trim() === '' || !Number.isFinite(Number(confirmed.opportunity))
+          || !sameDealRows(rows, after) || Math.round(Number(confirmed.opportunity) * 100) !== totalCents) {
+          throw new DealRowsMismatchError('CRM did not confirm synchronized rows and amount')
+        }
+        return 'changed'
+      }
+      catch (error) {
+        if (error instanceof DealRowsMismatchError) throw error
+        throw new DealRowsMismatchError('CRM write or verification failed; synchronization requires review')
+      }
+    },
+    async commentDealSync(dealId: number, requestId: string, expected: { companyId: number, currency: string }, text: string): Promise<void> {
+      const deal = await getDeal(dealId)
+      if (!deal || deal.originatorId !== DEAL_ORIGINATOR || deal.originId !== requestId || Number(deal.companyId) !== expected.companyId || deal.currencyId !== expected.currency) {
+        throw new Error('CRM deal identity changed before comment')
+      }
+      await call('crm.timeline.comment.add', { fields: { ENTITY_ID: dealId, ENTITY_TYPE: 'deal', COMMENT: text } })
     },
 
     async comment(dealId: number, text: string): Promise<void> {

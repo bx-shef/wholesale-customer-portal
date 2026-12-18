@@ -406,6 +406,19 @@ describe('сделка в CRM', () => {
     ufCrm_1639068391752: { title: 'Дата последнего платежа', type: 'date' },
   }
 
+  it('не занимает сделку с нулевой суммой, если в ней есть товары', async () => {
+    const f = fake([], [openDeal(60, 2, 'C2:NEW')], { items: { 60: { companyId: 7, stageId: 'C2:NEW' } }, rows: { 60: [{ PRODUCT_NAME: 'Бесплатный товар', QUANTITY: 1, PRICE: 0 }] } })
+    expect(await createB24Orders(f.call).createDeal(deal)).toBe(77)
+    expect(f.calls.some(c => c.method === 'crm.deal.productrows.set' && c.params.id === 60)).toBe(false)
+  })
+
+  it('не занимает защищённую сделку для новой заявки', async () => {
+    const f = fake([], [openDeal(60, 2, 'C2:NEW')])
+    expect(await createB24Orders(f.call, { protectedDealIds: new Set([60]) }).createDeal(deal)).toBe(77)
+    expect(f.calls.some(c => c.method === 'crm.item.update' && c.params.id === 60)).toBe(false)
+    expect(f.calls.some(c => c.method === 'crm.deal.productrows.set' && c.params.id === 60)).toBe(false)
+  })
+
   it('сделка выдачи ключа: первая заявка занимает её, а не заводит вторую (компания 5794, 08.12)', async () => {
     const f = fake([], [openDeal(60, 2, 'C2:NEW', DEAL_ORIGINATOR, '0.00', 'access-7')], { items: { 60: { originatorId: DEAL_ORIGINATOR, originId: 'access-7', opportunity: 0, companyId: 7, stageId: 'C2:NEW' } } })
     expect(await createB24Orders(f.call).createDeal(deal)).toBe(60)
@@ -448,6 +461,10 @@ describe('сделка в CRM', () => {
     expect(await relinkedOrders.setPaymentDue(40, '2026-12-21', 'original-request')).toBe('skip')
     await relinkedOrders.moveDeal(40, 'C2:NEED', { paymentDue: '2026-12-21', expectedOriginId: 'original-request' })
     expect(relinked.calls.some(c => c.method === 'crm.item.update')).toBe(false)
+    const otherCompany = fake([], [], { items: { 40: { originatorId: DEAL_ORIGINATOR, originId: 'original-request', companyId: 8, currencyId: 'BYN' } } })
+    expect(await createB24Orders(otherCompany.call).setPaymentDue(40, '2026-12-21', 'original-request', { companyId: 7, currency: 'BYN' })).toBe('skip')
+    expect(otherCompany.calls.some(c => c.method === 'crm.item.update')).toBe(false)
+
     expect(h.calls.some(x => x.method === 'crm.item.update')).toBe(false)
     // Два поля с одним названием или сбой чтения полей — стадия уходит без них.
     const dup = fake([], [], { fields: { ...DEAL_FIELDS, ufCrm_2: DEAL_FIELDS.ufCrm_1624691505618 } })
@@ -475,67 +492,6 @@ describe('сделка в CRM', () => {
     expect(await b.setPaymentDue(40, '2026-12-21')).toBe('written')
     expect(f.calls.filter(c => c.method === 'crm.item.update')).toHaveLength(1)
   })
-  describe('копия закрытой сделки роботом клиента', () => {
-    const rows = [{ PRODUCT_NAME: 'Клипса', QUANTITY: 18, PRICE: 5.616 }]
-    // Как сделка 68517 и её копия 68521 на портале клиента 08.12.2026: закрыта 13:37:02, копия 13:37:04.
-    const own = { originatorId: DEAL_ORIGINATOR, stageSemanticId: 'F', categoryId: 2, companyId: 7, comments: 'Заявка №26', opportunity: 101.09, movedTime: '2026-12-08T13:37:02+03:00' }
-    const copy = (id: number, over: Record<string, unknown> = {}) => ({ ...openDeal(id, 2, 'C2:BASE', '', '101.09'), COMMENTS: 'Заявка №26', DATE_CREATE: '2026-12-08T13:37:04+03:00', ...over })
-    const run = async (open: Record<string, unknown>[], r: Record<number, typeof rows>, o: Record<string, unknown> = own) => {
-      const f = fake([], open, { items: { 50: o }, rows: r })
-      return { res: await createB24Orders(f.call).clearRobotCopy(50), calls: f.calls }
-    }
-    const writes = (calls: { method: string }[]) => calls.filter(x => ['crm.deal.productrows.set', 'crm.item.update', 'crm.timeline.comment.add'].includes(x.method)).map(x => x.method)
-
-    it('одна копия в окне закрытия: товары, затем сумма и наш комментарий убраны, запись в ленте копии', async () => {
-      const { res, calls } = await run([copy(90)], { 50: rows, 90: rows })
-      expect(res).toBe('cleared')
-      expect(calls.find(c => c.method === 'crm.deal.list')!.params.filter).toEqual({ COMPANY_ID: 7, CATEGORY_ID: 2, STAGE_ID: 'C2:BASE', CLOSED: 'N', '>=DATE_CREATE': '2026-12-08T10:36:02+00:00', '<=DATE_CREATE': '2026-12-08T10:47:02+00:00' })
-      expect(writes(calls)).toEqual(['crm.deal.productrows.set', 'crm.item.update', 'crm.timeline.comment.add'])
-      expect(calls.find(c => c.method === 'crm.deal.productrows.set')!.params).toEqual({ id: 90, rows: [] })
-      expect(calls.find(c => c.method === 'crm.item.update')!.params).toEqual({ entityTypeId: 2, id: 90, fields: { opportunity: 0, comments: '' } })
-      expect(JSON.stringify(calls.find(c => c.method === 'crm.timeline.comment.add')!.params)).toContain('Клипса — 18')
-    })
-
-    it('не копия — не трогаем: товары, цена, метка, время, сумма, компания', async () => {
-      const cases: Array<[Record<string, unknown>, Record<number, typeof rows>]> = [
-        [copy(90), { 50: rows, 90: [{ ...rows[0]!, QUANTITY: 17 }] }],
-        [copy(90), { 50: rows, 90: [{ ...rows[0]!, PRICE: 6 }] }],
-        [copy(90, { ORIGINATOR_ID: 'ONE_C' }), { 50: rows, 90: rows }],
-        [copy(90, { DATE_CREATE: '2026-12-08T13:35:59+03:00' }), { 50: rows, 90: rows }],
-        [copy(90, { DATE_CREATE: '2026-12-08T13:47:03+03:00' }), { 50: rows, 90: rows }],
-        [copy(90, { OPPORTUNITY: '101.10' }), { 50: rows, 90: rows }],
-        [copy(90, { COMPANY_ID: '8' }), { 50: rows, 90: rows }],
-      ]
-      for (const [c, r] of cases) {
-        const { res, calls } = await run([c], r)
-        expect(res).toBe('none')
-        expect(writes(calls)).toEqual([])
-      }
-    })
-
-    it('две подходящие — не трогаем ни одну; своя не наша или ещё открыта — не ищем', async () => {
-      const two = await run([copy(90), copy(91)], { 50: rows, 90: rows, 91: rows })
-      expect(two.res).toBe('none')
-      expect(writes(two.calls)).toEqual([])
-      expect((await run([copy(90)], { 50: rows, 90: rows }, { ...own, stageSemanticId: 'P' })).res).toBe('open')
-      const foreign = await run([copy(90)], { 50: rows, 90: rows }, { ...own, originatorId: 'ONE_C' })
-      expect(foreign.res).toBe('none')
-      expect(foreign.calls.some(c => c.method === 'crm.deal.list')).toBe(false)
-    })
-
-    it('прошлый круг убрал товары, а сумму не успел — дочищаем; чужой комментарий не трогаем', async () => {
-      const half = await run([copy(90)], { 50: rows, 90: [] })
-      expect(half.res).toBe('cleared')
-      // Без товаров и без нашего комментария — сумму вписал менеджер: не трогаем.
-      const manual = await run([copy(90, { COMMENTS: 'своё' })], { 50: rows, 90: [] })
-      expect(manual.res).toBe('none')
-      expect(writes(manual.calls)).toEqual([])
-      const mine = await run([copy(90, { COMMENTS: 'своё' })], { 50: rows, 90: rows })
-      expect(mine.res).toBe('cleared')
-      expect(mine.calls.find(c => c.method === 'crm.item.update')!.params.fields).toEqual({ opportunity: 0 })
-    })
-  })
-
   it('сделок нет — новая в А_ФЕРМЕРЫ на «Проявил активность», ответственный компании, дело менеджеру', async () => {
     const f = fake()
     expect(await createB24Orders(f.call).createDeal(deal)).toBe(77)

@@ -204,10 +204,6 @@ export const resendPauseMs = (attempts: number) => Math.min(2 ** Math.max(attemp
 
 /** Захват отправки протухает: упавшая попытка не держит заявку дольше этого. */
 export const SENDING_STALE_MS = 2 * 60_000
-/** Сколько после закрытия заявки ищем копию сделки, которую делает робот клиента. */
-export const COPY_WINDOW_MS = 24 * 3_600_000
-/** Копии нет столько после закрытия — больше не ищем (робот копирует сразу). */
-export const COPY_GIVE_UP_MS = 60 * 60_000
 
 /**
  * Отпечаток того, что выбрал клиент: адрес, комментарий, товары и количество. Цены в него не входят:
@@ -254,12 +250,12 @@ export function createOrderStore(db: DatabaseSync) {
   const lineNotes = db.prepare('SELECT * FROM order_request WHERE lines_note IS NOT NULL AND deal_id IS NOT NULL ORDER BY id LIMIT ?')
   const clearNote = db.prepare('UPDATE order_request SET lines_note = NULL WHERE id = ? AND lines_note = ?')
   const setDue = db.prepare('UPDATE order_request SET payment_due = ? WHERE id = ? AND payment_due IS NOT ?')
-  const dueBehind = db.prepare(`SELECT * FROM order_request WHERE deal_id IS NOT NULL AND payment_due IS NOT NULL
+  const dueBehind = db.prepare(`SELECT * FROM order_request WHERE id > ? AND deal_id IS NOT NULL AND payment_due IS NOT NULL
     AND status IN ('shipped', 'delivered') AND payment_due_crm IS NOT payment_due ORDER BY id LIMIT ?`)
+  const dueCursor = db.prepare("SELECT value FROM app_state WHERE key = 'payment-due-cursor'")
+  const saveDueCursor = db.prepare(`INSERT INTO app_state (key, value, updated_at) VALUES ('payment-due-cursor', ?, ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`)
   const dueReported = db.prepare('UPDATE order_request SET payment_due_crm = ? WHERE id = ?')
-  const copies = db.prepare(`SELECT * FROM order_request WHERE deal_id IS NOT NULL AND copy_done = 0
-    AND status IN ('cancelled', 'delivered') AND updated_at >= ? ORDER BY id LIMIT ?`)
-  const copyDone = db.prepare('UPDATE order_request SET copy_done = 1 WHERE id = ?')
   const DONE = DONE_STATUSES.map(s => `'${s}'`).join(', ')
   const countTabs = db.prepare(`SELECT SUM(CASE WHEN status IN (${DONE}) THEN 0 ELSE 1 END) AS active,
       SUM(CASE WHEN status IN (${DONE}) THEN 1 ELSE 0 END) AS done FROM order_request WHERE company_id = ?`)
@@ -352,11 +348,14 @@ export function createOrderStore(db: DatabaseSync) {
     /** Дата платежа по остатку; null снимает только ожидающую отправку, не изменяя CRM. */
     setPaymentDue(id: number, day: string | null) { setDue.run(day, id, day) },
     /** Отгруженные и доставленные, чья дата платежа ещё не в сделке. */
-    paymentDueBehind(limit = 50): OrderRowDb[] { return dueBehind.all(limit) as unknown as OrderRowDb[] },
+    paymentDueBehind(limit = 50): OrderRowDb[] {
+      const cursor = Number((dueCursor.get() as { value: string } | undefined)?.value ?? 0)
+      let rows = dueBehind.all(cursor, limit) as unknown as OrderRowDb[]
+      if (!rows.length && cursor > 0) rows = dueBehind.all(0, limit) as unknown as OrderRowDb[]
+      return rows
+    },
+    paymentDueAttempted(id: number) { saveDueCursor.run(String(id), new Date().toISOString()) },
     paymentDueReported(id: number, day: string) { dueReported.run(day, id) },
-    /** Закрытые заявки за последние сутки, у которых копию сделки роботом клиента ещё не разбирали. */
-    closedForCopy(now: Date, limit = 20): OrderRowDb[] { return copies.all(new Date(now.getTime() - COPY_WINDOW_MS).toISOString(), limit) as unknown as OrderRowDb[] },
-    copyDone(id: number) { copyDone.run(id) },
     list(companyId: number, limit = 20, offset = 0): OrderListRow[] {
       const lim = Math.min(Math.max(Math.trunc(limit) || 20, 1), 50)
       const off = Math.min(Math.max(Math.trunc(offset) || 0, 0), 100_000)
