@@ -207,13 +207,14 @@ export function createB24Orders(rawCall: B24Call, opts: B24OrdersOptions = {}) {
     if (!Number.isFinite(moved) || clock() - moved < 60 * 60_000) return false
     const categoryId = Number(deal.categoryId)
     const base = stageByRole(await getStages(), categoryId, 'base')
-    if (!base) return false
+    // Если в прежней воронке нет «Базы клиентов», проверяем открытые сделки компании на всех стадиях.
+    if (!base && (await getFunnels()).legacy !== categoryId) return false
     const from = moved - COPY_BEFORE_MS
     const to = moved + COPY_AFTER_MS
     let previousId = 0
     for (let start = 0; start < 10000; start += 50) {
       const candidates = await call('crm.deal.list', {
-        filter: { COMPANY_ID: expected.companyId, CATEGORY_ID: categoryId, STAGE_ID: base.id, CLOSED: 'N', '>=DATE_CREATE': b24Time(from), '<=DATE_CREATE': b24Time(to) },
+        filter: { COMPANY_ID: expected.companyId, CATEGORY_ID: categoryId, ...(base ? { STAGE_ID: base.id } : {}), CLOSED: 'N', '>=DATE_CREATE': b24Time(from), '<=DATE_CREATE': b24Time(to) },
         select: ['ID', 'COMPANY_ID', 'CATEGORY_ID', 'STAGE_ID', 'CLOSED', 'DATE_CREATE', 'OPPORTUNITY'],
         order: { ID: 'ASC' }, start,
       }) as Array<Record<string, unknown>>
@@ -225,7 +226,7 @@ export function createB24Orders(rawCall: B24Call, opts: B24OrdersOptions = {}) {
           || row.COMPANY_ID === undefined || row.COMPANY_ID === null || row.CATEGORY_ID === undefined || row.CATEGORY_ID === null
           || row.STAGE_ID === undefined || row.STAGE_ID === null || row.CLOSED === undefined || row.CLOSED === null
           || row.OPPORTUNITY === undefined || row.OPPORTUNITY === null || String(row.OPPORTUNITY).trim() === '') return false
-        if (id === dealId || Number(row.COMPANY_ID) !== expected.companyId || Number(row.CATEGORY_ID) !== categoryId || String(row.STAGE_ID) !== base.id || row.CLOSED !== 'N' || created < from || created > to) continue
+        if (id === dealId || Number(row.COMPANY_ID) !== expected.companyId || Number(row.CATEGORY_ID) !== categoryId || (base && String(row.STAGE_ID) !== base.id) || row.CLOSED !== 'N' || created < from || created > to) continue
         const amount = Number(row.OPPORTUNITY)
         if (!Number.isFinite(amount) || amount < 0 || Math.round(amount * 100) !== 0 || (await rowsOf(id)).key) return false
       }
