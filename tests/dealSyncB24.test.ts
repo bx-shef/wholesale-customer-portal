@@ -235,6 +235,48 @@ describe('сохранение товарных строк сделки', () => 
   })
 
 
+  it('проверяет все открытые сделки старой воронки, где нет базы клиентов', async () => {
+    const now = Date.parse('2026-12-21T12:00:00Z')
+    let deal = { originatorId: DEAL_ORIGINATOR, originId: 'req', companyId: 1, currencyId: 'BYN', stageSemanticId: 'S', categoryId: 14, movedTime: '2026-11-23T14:34:02Z' }
+    let candidates: Record<string, unknown>[] = []
+    let copyRows: unknown[] = []
+    let readCount = 0
+    let changeAfterRead = false
+    const api = createB24Orders(async (method, params) => {
+      if (method === 'crm.item.get') {
+        readCount++
+        return { item: changeAfterRead && readCount > 1 ? { ...deal, originId: 'другая заявка' } : deal }
+      }
+      if (method === 'crm.category.list') return { categories: [{ id: 2, name: 'А_ФЕРМЕРЫ' }, { id: 14, name: 'Заявки ЛК (deprecated)' }] }
+      if (method === 'crm.status.list') return [{ STATUS_ID: 'C14:NEW', NAME: 'Новая', SORT: 10 }]
+      if (method === 'crm.deal.list') {
+        expect(params.filter).not.toHaveProperty('STAGE_ID')
+        return candidates
+      }
+      if (method === 'crm.deal.productrows.get') return copyRows
+      throw new Error(method)
+    }, { now: () => now })
+    const expected = { companyId: 1, currency: 'BYN' }
+    expect(await api.dealRowsWriteSafe(11, 'req', expected)).toBe(true)
+    candidates = [{ ID: '12', COMPANY_ID: '1', CATEGORY_ID: '14', STAGE_ID: 'C14:NEW', CLOSED: 'N', DATE_CREATE: '2026-11-23T14:34:03Z', OPPORTUNITY: '5' }]
+    expect(await api.dealRowsWriteSafe(11, 'req', expected)).toBe(false)
+    candidates[0]!.OPPORTUNITY = '0'
+    copyRows = [{ PRODUCT_NAME: 'неочищенный товар', QUANTITY: 1, PRICE: 1 }]
+    expect(await api.dealRowsWriteSafe(11, 'req', expected)).toBe(false)
+    copyRows = []
+    expect(await api.dealRowsWriteSafe(11, 'req', expected)).toBe(true)
+    candidates = []
+    copyRows = []
+    readCount = 0
+    changeAfterRead = true
+    expect(await api.dealRowsWriteSafe(11, 'req', expected)).toBe(false)
+    changeAfterRead = false
+    deal = { ...deal, categoryId: 9 }
+    expect(await api.dealRowsWriteSafe(11, 'req', expected)).toBe(false)
+    deal = { ...deal, categoryId: 14, movedTime: '2026-12-21T11:30:00Z' }
+    expect(await api.dealRowsWriteSafe(11, 'req', expected)).toBe(false)
+  })
+
   it('разрешает закрытую сделку только после окна робота и отсутствия необработанных копий', async () => {
     const now = Date.parse('2026-12-11T12:00:00Z')
     let deal = { originatorId: DEAL_ORIGINATOR, originId: 'req', companyId: 1, currencyId: 'BYN', stageSemanticId: 'S', categoryId: 2, movedTime: '2026-12-11T11:00:01Z' }
