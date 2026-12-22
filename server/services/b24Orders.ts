@@ -63,6 +63,8 @@ export interface B24OrdersOptions {
   protectedDealIds?: ReadonlySet<number>
 }
 
+const validDealAmount = (value: unknown) => (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '')) && Number.isFinite(Number(value)) && Number(value) >= 0
+
 export function createB24Orders(rawCall: B24Call, opts: B24OrdersOptions = {}) {
   const call: B24Call = async (method, params) => {
     const fields = params.fields && typeof params.fields === 'object' ? params.fields as Record<string, unknown> : {}
@@ -205,13 +207,14 @@ export function createB24Orders(rawCall: B24Call, opts: B24OrdersOptions = {}) {
     if (!Number.isFinite(moved) || clock() - moved < 60 * 60_000) return false
     const categoryId = Number(deal.categoryId)
     const base = stageByRole(await getStages(), categoryId, 'base')
-    if (!base) return false
+    // Если в прежней воронке нет «Базы клиентов», проверяем открытые сделки компании на всех стадиях.
+    if (!base && (await getFunnels()).legacy !== categoryId) return false
     const from = moved - COPY_BEFORE_MS
     const to = moved + COPY_AFTER_MS
     let previousId = 0
     for (let start = 0; start < 10000; start += 50) {
       const candidates = await call('crm.deal.list', {
-        filter: { COMPANY_ID: expected.companyId, CATEGORY_ID: categoryId, STAGE_ID: base.id, CLOSED: 'N', '>=DATE_CREATE': b24Time(from), '<=DATE_CREATE': b24Time(to) },
+        filter: { COMPANY_ID: expected.companyId, CATEGORY_ID: categoryId, ...(base ? { STAGE_ID: base.id } : {}), CLOSED: 'N', '>=DATE_CREATE': b24Time(from), '<=DATE_CREATE': b24Time(to) },
         select: ['ID', 'COMPANY_ID', 'CATEGORY_ID', 'STAGE_ID', 'CLOSED', 'DATE_CREATE', 'OPPORTUNITY'],
         order: { ID: 'ASC' }, start,
       }) as Array<Record<string, unknown>>
@@ -223,7 +226,7 @@ export function createB24Orders(rawCall: B24Call, opts: B24OrdersOptions = {}) {
           || row.COMPANY_ID === undefined || row.COMPANY_ID === null || row.CATEGORY_ID === undefined || row.CATEGORY_ID === null
           || row.STAGE_ID === undefined || row.STAGE_ID === null || row.CLOSED === undefined || row.CLOSED === null
           || row.OPPORTUNITY === undefined || row.OPPORTUNITY === null || String(row.OPPORTUNITY).trim() === '') return false
-        if (id === dealId || Number(row.COMPANY_ID) !== expected.companyId || Number(row.CATEGORY_ID) !== categoryId || String(row.STAGE_ID) !== base.id || row.CLOSED !== 'N' || created < from || created > to) continue
+        if (id === dealId || Number(row.COMPANY_ID) !== expected.companyId || Number(row.CATEGORY_ID) !== categoryId || (base && String(row.STAGE_ID) !== base.id) || row.CLOSED !== 'N' || created < from || created > to) continue
         const amount = Number(row.OPPORTUNITY)
         if (!Number.isFinite(amount) || amount < 0 || Math.round(amount * 100) !== 0 || (await rowsOf(id)).key) return false
       }
@@ -475,9 +478,8 @@ export function createB24Orders(rawCall: B24Call, opts: B24OrdersOptions = {}) {
     async dealAmountForSync(dealId: number, requestId: string, expected: { companyId: number, currency: string }): Promise<number | null> {
       const deal = await getDeal(dealId)
       if (!deal || deal.originatorId !== DEAL_ORIGINATOR || deal.originId !== requestId || Number(deal.companyId) !== expected.companyId || deal.currencyId !== expected.currency) return null
-      if (deal.opportunity === null || deal.opportunity === undefined || String(deal.opportunity).trim() === '') throw new Error('CRM amount is unavailable')
+      if (!validDealAmount(deal.opportunity)) throw new Error('CRM amount is unavailable')
       const amount = Number(deal.opportunity)
-      if (!Number.isFinite(amount) || amount < 0) throw new Error('CRM amount is invalid')
       return amount
     },
 
@@ -534,10 +536,43 @@ export function createB24Orders(rawCall: B24Call, opts: B24OrdersOptions = {}) {
     /** Заменить товары только в сделке этой заявки и подтвердить результат чтением. */
     async syncDealRows(dealId: number, requestId: string, rows: SyncedDealRow[], expected: { companyId: number, currency: string }): Promise<'changed' | 'same' | 'skip'> {
       if (opts.protectedDealIds?.has(dealId)) return 'skip'
-      const deal = await getDeal(dealId)
+      let deal = await getDeal(dealId)
       if (!deal || deal.originatorId !== DEAL_ORIGINATOR || deal.originId !== requestId || Number(deal.companyId) !== expected.companyId || deal.currencyId !== expected.currency) return 'skip'
-      if (deal.isManualOpportunity !== 'N') throw new DealRowsMismatchError('CRM manual amount is enabled or unknown')
-      if (deal.opportunity === null || deal.opportunity === undefined || String(deal.opportunity).trim() === '' || !Number.isFinite(Number(deal.opportunity))) throw new DealRowsMismatchError('CRM amount is unavailable')
+      let switched = false
+      let switchedStage: Record<string, unknown> | undefined
+      const unchangedStage = (value: Record<string, unknown>) => !switchedStage || (value.stageId === switchedStage.stageId && value.categoryId === switchedStage.categoryId && value.stageSemanticId === switchedStage.stageSemanticId && value.movedTime === switchedStage.movedTime)
+      let attemptedSwitch = false
+      try {
+      const skipOrHold = (): 'skip' => {
+        if (switched) throw new DealRowsMismatchError('CRM changed after automatic amount switch')
+        return 'skip'
+      }
+      if (deal.isManualOpportunity !== 'N' && deal.isManualOpportunity !== 'Y') throw new DealRowsMismatchError('CRM amount mode is unknown')
+      if (!validDealAmount(deal.opportunity)) throw new DealRowsMismatchError('CRM amount is unavailable')
+      if (deal.isManualOpportunity === 'Y') {
+        const validStage = (value: Record<string, unknown>) => typeof value.stageId === 'string' && !!value.stageId.trim()
+          && (typeof value.categoryId === 'number' || (typeof value.categoryId === 'string' && value.categoryId.trim() !== ''))
+          && Number.isSafeInteger(Number(value.categoryId)) && Number(value.categoryId) >= 0
+          && typeof value.movedTime === 'string' && Number.isFinite(Date.parse(value.movedTime))
+        if (!validDealAmount(deal.opportunity) || !validStage(deal)) throw new DealRowsMismatchError('CRM deal state is incomplete')
+        // Источник суммы — 1С. Переключаем только проверенную сделку и перечитываем результат.
+        if (await rowsWriteSafe(dealId, requestId, expected) !== true) return 'skip'
+        const latest = await getDeal(dealId)
+        if (!latest || latest.originatorId !== DEAL_ORIGINATOR || latest.originId !== requestId || Number(latest.companyId) !== expected.companyId || latest.currencyId !== expected.currency
+          || latest.isManualOpportunity !== 'Y' || latest.stageSemanticId !== deal.stageSemanticId || latest.stageId !== deal.stageId || latest.categoryId !== deal.categoryId || latest.movedTime !== deal.movedTime
+          || !validDealAmount(latest.opportunity) || !validStage(latest)) return 'skip'
+        switchedStage = latest
+        attemptedSwitch = true
+        try { await call('crm.item.update', { entityTypeId: 2, id: dealId, fields: { isManualOpportunity: 'N' } }) }
+        catch { throw new DealRowsMismatchError('CRM automatic amount switch was not confirmed') }
+        switched = true
+        deal = await getDeal(dealId)
+        if (!deal || deal.originatorId !== DEAL_ORIGINATOR || deal.originId !== requestId || Number(deal.companyId) !== expected.companyId || deal.currencyId !== expected.currency
+          || deal.isManualOpportunity !== 'N' || deal.stageSemanticId !== latest.stageSemanticId || deal.stageId !== latest.stageId || deal.categoryId !== latest.categoryId || deal.movedTime !== latest.movedTime) {
+          throw new DealRowsMismatchError('CRM automatic amount switch was not confirmed')
+        }
+      }
+      if (!validDealAmount(deal.opportunity)) throw new DealRowsMismatchError('CRM amount is unavailable')
       const readRows = async () => await call('crm.deal.productrows.get', { id: dealId }) as Array<{
         PRODUCT_NAME?: string
         QUANTITY?: number | string
@@ -548,35 +583,38 @@ export function createB24Orders(rawCall: B24Call, opts: B24OrdersOptions = {}) {
       const totalCents = rows.reduce((sum, row) => sum + Math.round(row.PRICE * row.QUANTITY * 100), 0)
       if (sameDealRows(rows, before) && Math.round(Number(deal.opportunity) * 100) === totalCents) {
         const confirmed = await getDeal(dealId)
-        if (!confirmed || confirmed.originatorId !== DEAL_ORIGINATOR || confirmed.originId !== requestId || Number(confirmed.companyId) !== expected.companyId || confirmed.currencyId !== expected.currency || confirmed.isManualOpportunity !== 'N'
-          || confirmed.opportunity === null || confirmed.opportunity === undefined || String(confirmed.opportunity).trim() === '' || !Number.isFinite(Number(confirmed.opportunity)) || Math.round(Number(confirmed.opportunity) * 100) !== totalCents) return 'skip'
+        if (!confirmed || confirmed.originatorId !== DEAL_ORIGINATOR || confirmed.originId !== requestId || Number(confirmed.companyId) !== expected.companyId || confirmed.currencyId !== expected.currency || confirmed.isManualOpportunity !== 'N' || !unchangedStage(confirmed)
+          || !validDealAmount(confirmed.opportunity) || Math.round(Number(confirmed.opportunity) * 100) !== totalCents) return skipOrHold()
         return 'same'
       }
       const beforeWrite = await getDeal(dealId)
-      if (!beforeWrite || beforeWrite.originatorId !== DEAL_ORIGINATOR || beforeWrite.originId !== requestId || Number(beforeWrite.companyId) !== expected.companyId || beforeWrite.currencyId !== expected.currency || beforeWrite.isManualOpportunity !== 'N') return 'skip'
-      if (beforeWrite.opportunity === null || beforeWrite.opportunity === undefined || String(beforeWrite.opportunity).trim() === '' || !Number.isFinite(Number(beforeWrite.opportunity))) throw new DealRowsMismatchError('CRM amount is unavailable before write')
-      if (await rowsWriteSafe(dealId, requestId, expected) !== true) return 'skip'
+      if (!beforeWrite || beforeWrite.originatorId !== DEAL_ORIGINATOR || beforeWrite.originId !== requestId || Number(beforeWrite.companyId) !== expected.companyId || beforeWrite.currencyId !== expected.currency || beforeWrite.isManualOpportunity !== 'N' || !unchangedStage(beforeWrite)) return skipOrHold()
+      if (!validDealAmount(beforeWrite.opportunity)) throw new DealRowsMismatchError('CRM amount is unavailable before write')
+      if (await rowsWriteSafe(dealId, requestId, expected) !== true) return skipOrHold()
       const latest = await getDeal(dealId)
-      if (!latest || latest.originatorId !== DEAL_ORIGINATOR || latest.originId !== requestId || Number(latest.companyId) !== expected.companyId || latest.currencyId !== expected.currency || latest.isManualOpportunity !== 'N' || latest.stageSemanticId !== beforeWrite.stageSemanticId || latest.movedTime !== beforeWrite.movedTime) return 'skip'
-      if (latest.opportunity === null || latest.opportunity === undefined || String(latest.opportunity).trim() === '' || !Number.isFinite(Number(latest.opportunity))) throw new DealRowsMismatchError('CRM amount is unavailable before write')
+      if (!latest || latest.originatorId !== DEAL_ORIGINATOR || latest.originId !== requestId || Number(latest.companyId) !== expected.companyId || latest.currencyId !== expected.currency || latest.isManualOpportunity !== 'N' || !unchangedStage(latest) || latest.stageSemanticId !== beforeWrite.stageSemanticId || latest.movedTime !== beforeWrite.movedTime) return skipOrHold()
+      if (!validDealAmount(latest.opportunity)) throw new DealRowsMismatchError('CRM amount is unavailable before write')
       try {
-        if (rows.length || !sameDealRows(rows, before)) await call('crm.deal.productrows.set', { id: dealId, rows })
+        if (rows.length || !sameDealRows(rows, before)) {
+          await call('crm.deal.productrows.set', { id: dealId, rows })
+        }
         if (!rows.length) {
           const emptyDeal = await getDeal(dealId)
-          if (!emptyDeal || emptyDeal.originatorId !== DEAL_ORIGINATOR || emptyDeal.originId !== requestId || Number(emptyDeal.companyId) !== expected.companyId || emptyDeal.currencyId !== expected.currency || emptyDeal.isManualOpportunity !== 'N') {
+          if (!emptyDeal || emptyDeal.originatorId !== DEAL_ORIGINATOR || emptyDeal.originId !== requestId || Number(emptyDeal.companyId) !== expected.companyId || emptyDeal.currencyId !== expected.currency || emptyDeal.isManualOpportunity !== 'N' || !unchangedStage(emptyDeal)) {
             throw new DealRowsMismatchError('CRM deal identity changed after clearing rows')
           }
           if (await rowsWriteSafe(dealId, requestId, expected) !== true) throw new DealRowsMismatchError('CRM stage changed after clearing rows')
           const latestEmpty = await getDeal(dealId)
-          if (!latestEmpty || latestEmpty.originatorId !== DEAL_ORIGINATOR || latestEmpty.originId !== requestId || Number(latestEmpty.companyId) !== expected.companyId || latestEmpty.currencyId !== expected.currency || latestEmpty.isManualOpportunity !== 'N' || latestEmpty.stageSemanticId !== emptyDeal.stageSemanticId || latestEmpty.movedTime !== emptyDeal.movedTime) throw new DealRowsMismatchError('CRM deal changed after clearing rows')
-          if (latestEmpty.opportunity === null || latestEmpty.opportunity === undefined || String(latestEmpty.opportunity).trim() === '' || !Number.isFinite(Number(latestEmpty.opportunity))) throw new DealRowsMismatchError('CRM amount is unavailable after clearing rows')
-          if (Math.round(Number(latestEmpty.opportunity) * 100) !== 0) await call('crm.item.update', { entityTypeId: 2, id: dealId, fields: { opportunity: 0, isManualOpportunity: 'N' } })
+          if (!latestEmpty || latestEmpty.originatorId !== DEAL_ORIGINATOR || latestEmpty.originId !== requestId || Number(latestEmpty.companyId) !== expected.companyId || latestEmpty.currencyId !== expected.currency || latestEmpty.isManualOpportunity !== 'N' || !unchangedStage(latestEmpty) || latestEmpty.stageSemanticId !== emptyDeal.stageSemanticId || latestEmpty.movedTime !== emptyDeal.movedTime) throw new DealRowsMismatchError('CRM deal changed after clearing rows')
+          if (!validDealAmount(latestEmpty.opportunity)) throw new DealRowsMismatchError('CRM amount is unavailable after clearing rows')
+          if (Math.round(Number(latestEmpty.opportunity) * 100) !== 0) {
+            await call('crm.item.update', { entityTypeId: 2, id: dealId, fields: { opportunity: 0, isManualOpportunity: 'N' } })
+          }
         }
         const after = await readRows()
         const confirmed = await getDeal(dealId)
         if (!confirmed || confirmed.originatorId !== DEAL_ORIGINATOR || confirmed.originId !== requestId || Number(confirmed.companyId) !== expected.companyId || confirmed.currencyId !== expected.currency
-          || confirmed.isManualOpportunity !== 'N' || confirmed.opportunity === null || confirmed.opportunity === undefined
-          || String(confirmed.opportunity).trim() === '' || !Number.isFinite(Number(confirmed.opportunity))
+          || confirmed.isManualOpportunity !== 'N' || !unchangedStage(confirmed) || !validDealAmount(confirmed.opportunity)
           || !sameDealRows(rows, after) || Math.round(Number(confirmed.opportunity) * 100) !== totalCents) {
           throw new DealRowsMismatchError('CRM did not confirm synchronized rows and amount')
         }
@@ -585,6 +623,11 @@ export function createB24Orders(rawCall: B24Call, opts: B24OrdersOptions = {}) {
       catch (error) {
         if (error instanceof DealRowsMismatchError) throw error
         throw new DealRowsMismatchError('CRM write or verification failed; synchronization requires review')
+      }
+      }
+      catch (error) {
+        if (error instanceof DealRowsMismatchError || !attemptedSwitch) throw error
+        throw new DealRowsMismatchError('CRM automatic amount switch or follow-up was not confirmed')
       }
     },
     async commentDealSync(dealId: number, requestId: string, expected: { companyId: number, currency: string }, text: string): Promise<void> {

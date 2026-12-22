@@ -36,6 +36,60 @@ describe('синхронизация по свежим данным', () => {
     finally { log.mockRestore(); db.close() }
   })
 })
+describe('восстановление после переключения ручной суммы', () => {
+  it('после потери ответа сохраняет карантин и не обновляет товары и кабинет', async () => {
+    const db = new DatabaseSync(':memory:')
+    db.exec(`CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE order_request (id INTEGER, deal_id INTEGER, request_id TEXT, onec_order_guid TEXT, client_guid TEXT, company_id INTEGER, currency TEXT, status TEXT, crm_status TEXT);
+      INSERT INTO order_request VALUES (30, 12, 'request', 'guid', 'client', 1, 'BYN', 'new', 'new')`)
+    let deal = { originatorId: DEAL_ORIGINATOR, originId: 'request', companyId: 1, currencyId: 'BYN', isManualOpportunity: 'Y', stageSemanticId: 'P', stageId: 'C2:NEW', categoryId: 2, movedTime: '2026-01-01', opportunity: 100 }
+    const stored = [{ ...desired[0]!, MEASURE_CODE: 796, QUANTITY: 1 }]
+    let writes = 0
+    let switches = 0
+    let applied = 0
+    const api = createB24Orders(async (method) => {
+      if (method === 'crm.measure.list') return [{ ID: '1', CODE: '796', SYMBOL_RUS: 'шт' }]
+      if (method === 'crm.item.get') return { item: deal }
+      if (method === 'crm.item.update') { switches++; deal = { ...deal, isManualOpportunity: 'N', opportunity: 12 }; throw new Error('lost response') }
+      if (method === 'crm.deal.productrows.get') return stored
+      if (method === 'crm.deal.productrows.set') { writes++; return true }
+      throw new Error(method)
+    })
+    const read = async () => [{ itemGuid: 'item', qty: 2, price: 10, total: 24, netTotal: 20, vatAmount: 4, vatRate: 20, cancelled: false }]
+    const lookup = () => ({ name: 'Товар', sku: '', unit: 'шт' })
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const run = () => syncDealRowsBatch(db, api, read, lookup, () => { applied++ })
+      expect(await run()).toMatchObject({ failed: 1, statusEligible: [] })
+      expect(deal.isManualOpportunity).toBe('N')
+      expect(await run()).toMatchObject({ failed: 1, statusEligible: [] })
+      expect(switches).toBe(1)
+      expect(db.prepare("SELECT key FROM app_state WHERE key='deal-rows-sync-blocked:30'").get()).toBeTruthy()
+      expect(db.prepare("SELECT key FROM app_state WHERE key='deal-rows-sync:30'").get()).toBeTruthy()
+      expect(writes).toBe(0)
+      expect(applied).toBe(0)
+    }
+    finally { log.mockRestore(); db.close() }
+  })
+
+  it('включает автоматическую сумму даже при совпадении товаров и суммы', async () => {
+    const db = new DatabaseSync(':memory:')
+    db.exec('CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)')
+    let automatic = false
+    const write = vi.fn(async () => { automatic = true; return 'same' as const })
+    const notes: string[] = []
+    const api: DealSyncApi = { dealRowsForSync: async () => desired, dealAmountForSync: async () => 24, dealAutoAmountForSync: async () => automatic, dealRowsWriteSafe: async () => true, syncDealRows: write, hasDealSyncComment: async () => false, commentDealSync: async (_id, _req, _expected, text) => { notes.push(text) } }
+    const order = { id: 30, dealId: 12, requestId: 'request', companyId: 1, currency: 'BYN' }
+    expect(await reconcileDeal(db, api, order, desired)).toBe('changed')
+    await deliverConfirmedComment(db, api, order)
+    expect(write).toHaveBeenCalledOnce()
+    expect(notes[0]).toContain('автоматический расчёт')
+    db.close()
+  })
+
+
+})
+
 describe('ошибка подтверждения суммы', () => {
   it('останавливает повторную запись только для проблемной заявки', async () => {
     const db = new DatabaseSync(':memory:')
@@ -493,6 +547,9 @@ describe('подтверждённая кассовая выдача', () => {
       expect((await run()).statusEligible).toEqual([])
       db.prepare('INSERT INTO app_state VALUES (?, ?, ?)').run('deal-rows-status:29', JSON.stringify({ status: 'delivered', version: 'v1' }), 'now')
       expect((await run()).statusEligible).toEqual([29])
+      db.prepare('INSERT INTO app_state VALUES (?, ?, ?)').run('deal-rows-sync:29', JSON.stringify({ marker: 'pending', text: 'pending', rows: desired }), 'now')
+      expect((await run()).statusEligible).toEqual([])
+      expect(stored).toBe(3)
       own = false
       expect((await run()).statusEligible).toEqual([])
       expect(stored).toBe(3)

@@ -159,16 +159,19 @@ export async function reconcileDeal(
   const amount = await api.dealAmountForSync(order.dealId, order.requestId, order)
   if (amount === null) return 'skip'
   const target = desired.reduce((sum, row) => sum + Math.round(row.PRICE * row.QUANTITY * 100), 0)
-  if (sameDealRows(desired, current) && Math.round(amount * 100) === target) {
+  const automatic = await api.dealAutoAmountForSync(order.dealId, order.requestId, order)
+  if (sameDealRows(desired, current) && Math.round(amount * 100) === target && automatic) {
     await confirmReadOnly(desired)
     return 'same'
   }
   const marker = `синхронизация ЛК ${randomUUID()}`
   const amountNote = Math.round(amount * 100) === target ? '' : ` Сумма сделки: ${amount.toFixed(2)} → ${(target / 100).toFixed(2)}.`
-  const text = neutralizeBb(`${describeDealRowChanges(current, desired)}${amountNote} ${marker}`)
+  const modeNote = automatic ? '' : ' Включён автоматический расчёт суммы.'
+  const text = neutralizeBb(`${describeDealRowChanges(current, desired)}${amountNote}${modeNote} ${marker}`)
   save({ marker, text, rows: desired })
   const result = await api.syncDealRows(order.dealId, order.requestId, desired, order)
   if (result === 'skip') { clear(); return 'skip' }
+  if (!automatic) await confirmReadOnly(desired)
   save({ marker, text, rows: desired, confirmed: true })
   queueConfirmedComment(db, order.id, { marker, text, rows: desired, confirmed: true })
   return 'changed'
@@ -222,11 +225,13 @@ export async function syncDealRowsBatch(
     const blockKey = `deal-rows-sync-blocked:${order.id}`
     let blocked = false
     let statusCurrent = false
+    let hasPendingWrite = false
     try {
       blocked = !!db.prepare('SELECT key FROM app_state WHERE key = ?').get(blockKey)
     const proofRow = db.prepare('SELECT value FROM app_state WHERE key = ?').get(`deal-rows-status:${order.id}`) as { value: string } | undefined
     const proof = proofRow ? JSON.parse(proofRow.value) as { status: string, version: string } : undefined
-    const statusPending = db.prepare('SELECT key FROM app_state WHERE key IN (?, ?)').get(`terminal-order-pending:${order.id}`, `terminal-order-orphan:${order.id}`)
+    hasPendingWrite = !!db.prepare('SELECT key FROM app_state WHERE key = ?').get(`deal-rows-sync:${order.id}`)
+    const statusPending = db.prepare('SELECT key FROM app_state WHERE key IN (?, ?, ?)').get(`terminal-order-pending:${order.id}`, `terminal-order-orphan:${order.id}`, `deal-rows-sync:${order.id}`)
     statusCurrent = !statusPending && (order.crmStatus === order.status || (!!proof?.version && proof.status === order.status))
     const documentVersion = order.crmStatus !== order.status && proof?.status === order.status ? proof.version : undefined
       let verifiedFresh: NonNullable<import('../../shared/onec/schemas').OrderStatusRowT['lines']> | undefined
@@ -277,7 +282,7 @@ export async function syncDealRowsBatch(
       else if (error instanceof OnecCashReceiptError) {
         // Кассовые товары не перезаписываем; строки для ЛК проверены прямым чтением.
         try {
-          if (await api.dealRowsForSync(order.dealId, order.requestId, order) !== null) {
+          if (!hasPendingWrite && await api.dealRowsForSync(order.dealId, order.requestId, order) !== null) {
             applyPortalLines?.(order, error.lines)
             if (statusCurrent && order.status === 'delivered') result.statusEligible.push(order.id)
           }
