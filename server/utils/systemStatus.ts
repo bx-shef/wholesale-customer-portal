@@ -6,7 +6,7 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { activeFlows, flowHealth, FLOWS, healthAlerts, type FlowHealth, type FlowRunRow } from './syncHealth'
 import { readAutoSyncPaused, staleMsFor } from './syncSchedule'
-import { parseScheduleEnv } from '../../shared/delivery'
+import { parseScheduleEnv, regionKey } from '../../shared/delivery'
 import { typicalAgreementFieldMissing } from '../services/onecOdataClients'
 
 const STARTED_AT = Date.now()
@@ -86,7 +86,7 @@ export function currentSystemStatus(): SystemStatus {
     telegram: resolveTelegramConfig() !== null,
     every: env.syncEvery,
     config: envWarnings(process.env),
-    envScheduleCities: env.deliverySchedule ? parseScheduleEnv(env.deliverySchedule).schedules.length : undefined,
+    envScheduleCities: env.deliverySchedule ? new Set(parseScheduleEnv(env.deliverySchedule).schedules.map(schedule => regionKey(schedule.region))).size : undefined,
     notes: typicalAgreementFieldMissing() ? ['Индивидуальные соглашения: фильтр не применяется — нет поля в 1С'] : [],
   })
 }
