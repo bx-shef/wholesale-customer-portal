@@ -43,13 +43,7 @@ describe('вход', () => {
     expect(await run([rec()])).toMatchObject({ ok: true, contactId: 5, companyId: 7, accessId: 11 })
   })
 
-  it('отдельные ключи одного контакта входят только в привязанную к ключу точку', async () => {
-    const secondKey = 'OtherKeyForPoint2345'
-    const records = [rec(), rec({ id: 12, companyId: 8, keyHash: await hashAccessKey(secondKey) })]
-    const companies = [company, { ...company, id: 8, onecGuid: '0d16986b-24f9-4029-b2a9-0106aacaaf0e' }]
-    expect(await run(records, KEY, '+375291234567', '1.1.1.1', companies)).toMatchObject({ ok: true, companyId: 7 })
-    expect(await run(records, secondKey, '+375291234567', '1.1.1.2', companies)).toMatchObject({ ok: true, companyId: 8 })
-  })
+
   it('лимит по IP: разные логины с одного адреса упираются в MAX_FAILS_PER_IP', async () => {
     for (let i = 0; i < MAX_FAILS_PER_IP; i++) await run([rec()], KEY, `user${i}@x.by`, '9.9.9.9')
     expect(await run([rec()], KEY, '+375291234567', '9.9.9.9')).toMatchObject({ ok: false, reason: 'locked', status: 429 })
@@ -122,8 +116,9 @@ describe('вход', () => {
 
   it('ключ сверяется со всеми записями контакта — вход в ту компанию, чей ключ', async () => {
     const other = rec({ id: 12, companyId: 8, keyHash: await hashAccessKey('OtherKey23456789') })
-    const result = await run([rec(), other], 'OtherKey23456789', '+375291234567', '1.1.1.1', [company, { ...company, id: 8 }])
-    expect(result).toMatchObject({ ok: true, companyId: 8, accessId: 12 })
+    const companies = [company, { ...company, id: 8, onecGuid: '0d16986b-24f9-4029-b2a9-0106aacaaf0e' }]
+    expect(await run([rec(), other], KEY, '+375291234567', '1.1.1.1', companies)).toMatchObject({ ok: true, companyId: 7, accessId: 11 })
+    expect(await run([rec(), other], 'OtherKey23456789', '+375291234567', '1.1.1.2', companies)).toMatchObject({ ok: true, companyId: 8, accessId: 12 })
   })
 
   it('CRM недоступна — 503, не «неверный ключ»', async () => {
