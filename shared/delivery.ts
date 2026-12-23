@@ -130,12 +130,12 @@ export function scheduleFromOnec(row: { regionGuid: string, weekdays: number[], 
 }
 
 /**
- * График доставки из env (решение владельца 2026-10-27, табличка логиста): дни через «;», город
- * через запятую — «Пн: Ивацевичи, Береза; Вт: Жабинка, …». Рейс — в город адреса доставки; времени
- * прибытия и отсечки в табличке нет: заявка едет ближайшим днём после сегодняшнего.
+ * График из env: «Пн: Береза@0/16:00; Вт: Пинск@1/16:00».
+ * После @ — за сколько дней до рейса и до какого времени принимается заказ (Минск).
+ * Без @ действует прежнее правило: до 23:59 предыдущего дня.
  */
 export function parseScheduleEnv(text: string): { schedules: TripSchedule[], warnings: string[] } {
-  const byCity = new Map<string, { city: string, days: Set<number> }>()
+  const byCity = new Map<string, { city: string, days: Set<number>, before: number, minutes: number }>()
   const warnings: string[] = []
   for (const part of text.split(';').map(p => p.trim()).filter(Boolean)) {
     const m = /^([^:]+):(.*)$/.exec(part)
@@ -144,9 +144,21 @@ export function parseScheduleEnv(text: string): { schedules: TripSchedule[], war
       warnings.push(`не понят день в «${part.slice(0, 20)}» — ожидается «Пн: Город, Город»`)
       continue
     }
-    for (const city of m[2]!.split(',').map(c => c.trim()).filter(Boolean)) {
-      const key = city.toLowerCase().replace(/ё/g, 'е')
-      const e = byCity.get(key) ?? { city, days: new Set<number>() }
+    for (const entry of m[2]!.split(',').map(c => c.trim()).filter(Boolean)) {
+      const match = /^([^@]+?)(?:@(\d+)\/(\d{1,2}:\d{2}))?$/.exec(entry)
+      const before = match?.[2] === undefined ? 1 : Number(match[2])
+      const minutes = match?.[3] === undefined ? 1439 : parseTime(match[3])
+      if (!match || before > 6 || minutes === null) {
+        warnings.push(`не понят город или срок в «${entry}»`)
+        continue
+      }
+      const city = match[1]!.trim()
+      if (!city) {
+        warnings.push(`не понят город или срок в «${entry}»`)
+        continue
+      }
+      const key = `${city.toLowerCase().replace(/ё/g, 'е')}|${before}|${minutes}`
+      const e = byCity.get(key) ?? { city, days: new Set<number>(), before, minutes }
       e.days.add(day)
       byCity.set(key, e)
     }
@@ -154,15 +166,14 @@ export function parseScheduleEnv(text: string): { schedules: TripSchedule[], war
   const schedules = [...byCity.values()].map(e => ({
     region: e.city,
     weekdays: [...e.days].sort(),
-    cutoffDaysBefore: 1,
-    cutoffMinutes: 24 * 60 - 1,
+    cutoffDaysBefore: e.before,
+    cutoffMinutes: e.minutes,
     arrivalFromMinutes: 0,
     arrivalToMinutes: 0,
     exceptions: [],
   }))
   return { schedules, warnings }
 }
-
 /** День календаря доставок: какие города едут в этот день и до какого времени принимается заявка. */
 export interface CalendarDay {
   /** `ГГГГ-ММ-ДД` по Минску. */
