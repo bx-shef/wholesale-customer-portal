@@ -44,10 +44,11 @@ describe('выход стирает фильтры (справка это обе
 describe('фавикон и превью ссылки', () => {
   it('фавикон и og:image — файлы в public, og:image абсолютным адресом', () => {
     const config = readFileSync('nuxt.config.ts', 'utf8')
-    expect(config).toContain("href: '/favicon.png'")
+    expect(config).toContain("href: '/algenalight-icon.svg'")
+    expect(readFileSync('public/algenalight-icon.svg', 'utf8')).toContain('<svg')
     const app = readFileSync('app/app.vue', 'utf8')
     expect(app).toMatch(/ogImage: \(\) => `\$\{origin\.value\}\/og\.png`/)
-    for (const f of ['public/favicon.png', 'public/og.png', 'public/icon-192.png']) expect(readFileSync(f).subarray(1, 4).toString()).toBe('PNG')
+    for (const f of ['public/og.png', 'public/icon-192.png']) expect(readFileSync(f).subarray(1, 4).toString()).toBe('PNG')
   })
 })
 
