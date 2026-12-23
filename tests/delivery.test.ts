@@ -126,6 +126,19 @@ describe('график доставки из env (табличка логист�
     // Понедельник 2026-11-02: сегодняшний рейс уже не успеть (заявка — до конца прошлого дня), следующий — чт.
     expect(nextDelivery(schedules, 'Ивацевичи', new Date('2026-11-02T06:00:00Z'))?.date).toBe('2026-11-05')
   })
+  it('сроки по городам и дням: сегодня, накануне и за два дня; после срока — следующий рейс', async () => {
+    const { deliveryCalendar } = await import('../shared/delivery')
+    const { schedules, warnings } = parseScheduleEnv('Пн: Береза@0/16:00, Ивацевичи@0/12:00; Вт: Пинск@1/16:00; Чт: Ивацевичи@1/16:00; Пт: Пинск@2/16:00, Белоозерск@1/16:00')
+    expect(warnings).toEqual([])
+    const monday = new Date('2026-12-28T08:00:00Z')
+    const cal = deliveryCalendar(schedules, monday, 5)
+    expect(cal[0]!.cities.find(c => c.city === 'Ивацевичи')!.cutoffAt).toBe('2026-12-28T09:00:00.000Z')
+    expect(cal[0]!.cities.find(c => c.city === 'Береза')!.cutoffAt).toBe('2026-12-28T13:00:00.000Z')
+    expect(cal[4]!.cities.find(c => c.city === 'Пинск')!.cutoffAt).toBe('2026-12-30T13:00:00.000Z')
+    expect(cal[4]!.cities.find(c => c.city === 'Белоозерск')!.cutoffAt).toBe('2026-12-31T13:00:00.000Z')
+    expect(nextDelivery(schedules, 'Ивацевичи', new Date('2026-12-28T09:01:00Z'))?.date).toBe('2026-12-31')
+    expect(parseScheduleEnv('Пн: Береза@x/16:00, Брест@0/25:00').warnings).toHaveLength(2)
+  })
   it('без окна прибытия formatSlot показывает только день', async () => {
     const { formatSlot } = await import('../shared/delivery')
     expect(formatSlot({ arrivalFrom: '2026-11-01T21:00:00.000Z', arrivalTo: '2026-11-01T21:00:00.000Z' })).not.toMatch(/\d{2}:\d{2}/)
