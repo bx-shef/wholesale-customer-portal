@@ -49,7 +49,7 @@ export interface TabContact extends ContactInfo {
 }
 
 export type TabResult =
-  | { status: 200, body: { contacts: TabContact[], hasGuid: boolean } | { key: string, expiresAt: string | null } | { revoked: number } }
+  | { status: 200, body: { contacts: TabContact[], hasGuid: boolean, roleRequired?: boolean, roleUnavailable?: boolean, revocable?: TabContact[] } | { key: string, expiresAt: string | null } | { revoked: number } }
   | { status: 400 | 403 | 409, body: { error: string } }
 
 /** Хост из домена фрейма: только имя и порт, без схемы, пути и учётных данных. */
@@ -104,27 +104,31 @@ export async function runTabAction(req: TabRequest, deps: TabDeps, now = new Dat
 
   if (req.action === 'list') {
     const candidates = await deps.listCompanyContacts(req.companyId, asUser)
-    const contacts: ContactInfo[] = []
-    for (const contact of candidates) {
-      if (!deps.enforceContactRole || await deps.dir.contactInCompany(contact.id, req.companyId)) contacts.push(contact)
-    }
-    // GUID 1С — сразу при открытии: без него выдать ключ нельзя, и узнавать это по клику поздно.
     const hasGuid = !!(await deps.dir.getCompany(req.companyId))?.onecGuid
-    const records = (await deps.dir.listAccessByContacts(contacts.map(c => c.id))).filter(r => r.companyId === req.companyId)
-    return {
-      status: 200,
-      body: {
-        hasGuid,
-        contacts: contacts.map((c) => {
-          // Записей на контакт в компании может быть несколько после ручных правок: берём действующую.
-          const own = records.filter(r => r.contactId === c.id)
-          const r = own.find(x => accessState(x, now) === 'active') ?? own[0]
-          return { ...c, access: accessState(r, now), expiresAt: r?.expiresAt ?? null }
-        }),
-      },
-    }
-  }
+    const records = (await deps.dir.listAccessByContacts(candidates.map(c => c.id))).filter(r => r.companyId === req.companyId)
+    const visible: TabContact[] = candidates.map((c) => {
+      const own = records.filter(r => r.contactId === c.id)
+      const r = own.find(x => accessState(x, now) === 'active') ?? own[0]
+      return { ...c, access: accessState(r, now), expiresAt: r?.expiresAt ?? null }
+    })
+    if (!deps.enforceContactRole) return { status: 200, body: { contacts: visible, hasGuid } }
 
+    const contacts: TabContact[] = []
+    let roleUnavailable = false
+    try {
+      for (const contact of visible) {
+        if (await deps.dir.contactInCompany(contact.id, req.companyId)) contacts.push(contact)
+      }
+    }
+    catch {
+      // Не выдаём новые ключи без проверки, но разрешаем отозвать уже выданные.
+      roleUnavailable = true
+      contacts.length = 0
+    }
+    const allowed = new Set(contacts.map(c => c.id))
+    const revocable = visible.filter(c => c.access === 'active' && !allowed.has(c.id))
+    return { status: 200, body: { contacts, hasGuid, roleRequired: true, roleUnavailable, revocable } }
+  }
   if (!req.contactId) return { status: 400, body: { error: 'Не выбран контакт' } }
 
   if (req.action === 'issue') {

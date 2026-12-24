@@ -99,16 +99,25 @@ describe('вкладка компании: действия', () => {
   })
 
   it('при включённой роли список и выдача отсекают чужую роль, отзыв остаётся доступен', async () => {
-    const dir = fakeDir()
+    const dir = fakeDir([rec({ id: 2, contactId: 6 })])
     dir.contactInCompany = async id => id === 5
     const d = deps({ dir, enforceContactRole: true, listCompanyContacts: async () => [
       { id: 5, name: 'А', phones: [], emails: [] },
       { id: 6, name: 'Б', phones: [], emails: [] },
     ] })
-    expect((await runTabAction(req(), d, NOW)).body).toMatchObject({ contacts: [{ id: 5 }] })
+    expect((await runTabAction(req(), d, NOW)).body).toMatchObject({ contacts: [{ id: 5 }], revocable: [{ id: 6, access: 'active' }], roleUnavailable: false })
     expect((await runTabAction(req({ action: 'issue', contactId: 6 }), d, NOW)).status).toBe(409)
     expect(d.dir.upsertAccess).not.toHaveBeenCalled()
     expect((await runTabAction(req({ action: 'revoke', contactId: 6 }), d, NOW)).status).toBe(200)
+  })
+  it('при сбое 1С нельзя выдать новый ключ, но действующий можно отозвать', async () => {
+    const dir = fakeDir([rec()])
+    dir.contactInCompany = async () => { throw new Error('1С недоступна') }
+    const d = deps({ dir, enforceContactRole: true })
+    expect((await runTabAction(req(), d, NOW)).body).toMatchObject({ contacts: [], revocable: [{ id: 5, access: 'active' }], roleUnavailable: true })
+    await expect(runTabAction(req({ action: 'issue', contactId: 5 }), d, NOW)).rejects.toThrow()
+    expect(d.dir.upsertAccess).not.toHaveBeenCalled()
+    expect((await runTabAction(req({ action: 'revoke', contactId: 5 }), d, NOW)).status).toBe(200)
   })
   it('список сразу говорит, что у компании нет GUID 1С', async () => {
     expect((await runTabAction(req(), deps({ dir: fakeDir([], { guid: null }) }), NOW)).body).toMatchObject({ hasGuid: false })
