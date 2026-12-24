@@ -18,10 +18,12 @@ export default defineEventHandler(async (event) => {
   // лимитера. Лимит — по адресу клиента: токен ещё не проверен, доверять companyId нельзя.
   if (!hosts.includes(normalizeHost(parsed.data.domain) ?? '')) throw createError({ statusCode: 403, message: 'Портал не подключён к ЛК' })
   if (!limiter.take(clientIp(getRequestHeader(event, 'x-forwarded-for'), event.node.req.socket.remoteAddress, env.trustProxy))) throw createError({ statusCode: 429, message: 'Слишком часто, подождите минуту' })
+  const directory = useRoleAccessDirectory()
   const result = await runTabAction(parsed.data, {
     allowedHosts: hosts,
     userCall: portalUserCall,
-    dir: useRoleAccessDirectory(),
+    dir: directory,
+    eligibleContactIds: directory.eligibleContactIds,
     enforceContactRole: !!env.onecAccessRoleGuid,
     listCompanyContacts: (id, call) => listCompanyContacts(call, id),
     forgetAccess: forgetAccessCheck,

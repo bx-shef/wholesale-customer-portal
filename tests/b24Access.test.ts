@@ -26,8 +26,12 @@ function fakePortal(items: Item[], opts: { ignoreFilter?: boolean, companies?: R
         throw new Error('503')
       }
       case 'crm.item.list': {
-        const f = params.filter as { contactId: number }
-        return { items: opts.ignoreFilter ? items : items.filter(i => i.contactId === f.contactId) }
+        const f = params.filter as { contactId?: number, companyId?: number, '>id'?: number }
+        const filtered = opts.ignoreFilter ? items : items.filter(i =>
+          (f.contactId === undefined || i.contactId === f.contactId)
+          && (f.companyId === undefined || i.companyId === f.companyId)
+          && (f['>id'] === undefined || i.id > f['>id']))
+        return { items: [...filtered].sort((a, b) => a.id - b.id).slice(0, 50) }
       }
       case 'crm.item.update': {
         const it = items.find(i => i.id === params.id)!
@@ -63,6 +67,26 @@ describe('createB24AccessDirectory', () => {
     expect(recs.map(r => r.id)).toEqual([1])
   })
 
+  it('полный список компании проходит страницы и отзывает доступ контакта дальше двадцатого', async () => {
+    const p = fakePortal(Array.from({ length: 75 }, (_, i) => item(i + 1, i + 1, 7)))
+    const dir = createB24AccessDirectory(p.call)
+    expect(await dir.listCompanyAccess!(7)).toHaveLength(75)
+    expect(await dir.revokeAccessFull!(51, 7)).toBe(1)
+    expect(p.items[50]![F.status]).toBe('revoked')
+  })
+
+  it('полный отзыв охватывает все записи контакта, а выдача отказывает при дублях записей', async () => {
+    const p = fakePortal(Array.from({ length: 75 }, (_, i) => item(i + 1, 5, 7)))
+    const dir = createB24AccessDirectory(p.call)
+    await expect(dir.upsertAccessFull!(5, 7, 'new', null)).rejects.toThrow('ambiguous')
+    expect(p.items.every(i => i[F.status] === 'active')).toBe(true)
+    expect(await dir.revokeAccessFull!(5, 7)).toBe(75)
+    expect(p.items.every(i => i[F.status] === 'revoked')).toBe(true)
+  })
+  it('полный список отказывает, если CRM игнорирует фильтр компании или порядок ID', async () => {
+    const p = fakePortal([item(1, 5, 8)], { ignoreFilter: true })
+    await expect(createB24AccessDirectory(p.call).listCompanyAccess!(7)).rejects.toThrow('filter or order')
+  })
   it('отзыв — только в указанной компании', async () => {
     const p = fakePortal([item(1, 5, 7), item(2, 5, 8)])
     expect(await createB24AccessDirectory(p.call).revokeAccess(5, 7)).toBe(1)

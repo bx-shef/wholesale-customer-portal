@@ -33,6 +33,7 @@ export interface TabDeps {
   allowedHosts: string[]
   /** Показывать только контакты с разрешённой ролью 1С. */
   enforceContactRole?: boolean
+  eligibleContactIds?: (companyId: number, contactIds: number[]) => Promise<number[]>
   userCall: UserCall
   dir: AccessDirectory
   /** Контакты компании с телефонами и почтой — через переданный вызов (токен сотрудника). */
@@ -50,7 +51,7 @@ export interface TabContact extends ContactInfo {
 
 export type TabResult =
   | { status: 200, body: { contacts: TabContact[], hasGuid: boolean, roleRequired?: boolean, roleUnavailable?: boolean, revocable?: TabContact[] } | { key: string, expiresAt: string | null } | { revoked: number } }
-  | { status: 400 | 403 | 409, body: { error: string } }
+  | { status: 400 | 403 | 409 | 503, body: { error: string } }
 
 /** Хост из домена фрейма: только имя и порт, без схемы, пути и учётных данных. */
 export function normalizeHost(domain: string): string | null {
@@ -105,7 +106,9 @@ export async function runTabAction(req: TabRequest, deps: TabDeps, now = new Dat
   if (req.action === 'list') {
     const candidates = await deps.listCompanyContacts(req.companyId, asUser)
     const hasGuid = !!(await deps.dir.getCompany(req.companyId))?.onecGuid
-    const records = (await deps.dir.listAccessByContacts(candidates.map(c => c.id))).filter(r => r.companyId === req.companyId)
+    const records = deps.enforceContactRole
+      ? await (deps.dir.listCompanyAccess?.(req.companyId) ?? Promise.reject(new Error('Full access list unavailable')))
+      : (await deps.dir.listAccessByContacts(candidates.map(c => c.id))).filter(r => r.companyId === req.companyId)
     const visible: TabContact[] = candidates.map((c) => {
       const own = records.filter(r => r.contactId === c.id)
       const r = own.find(x => accessState(x, now) === 'active') ?? own[0]
@@ -116,9 +119,9 @@ export async function runTabAction(req: TabRequest, deps: TabDeps, now = new Dat
     const contacts: TabContact[] = []
     let roleUnavailable = false
     try {
-      for (const contact of visible) {
-        if (await deps.dir.contactInCompany(contact.id, req.companyId)) contacts.push(contact)
-      }
+      if (!deps.eligibleContactIds) throw new Error('Role filter unavailable')
+      const allowedIds = new Set(await deps.eligibleContactIds(req.companyId, visible.map(c => c.id)))
+      contacts.push(...visible.filter(contact => allowedIds.has(contact.id)))
     }
     catch {
       // Не выдаём новые ключи без проверки, но разрешаем отозвать уже выданные.
@@ -132,8 +135,19 @@ export async function runTabAction(req: TabRequest, deps: TabDeps, now = new Dat
   if (!req.contactId) return { status: 400, body: { error: 'Не выбран контакт' } }
 
   if (req.action === 'issue') {
-    const result = await issueAccessKey(deps.dir, { contactId: req.contactId, companyId: req.companyId }, now)
-    if (!result.ok) return { status: 409, body: { error: ERRORS[result.error] } }
+    let result: Awaited<ReturnType<typeof issueAccessKey>>
+    try {
+      result = await issueAccessKey(deps.dir, { contactId: req.contactId, companyId: req.companyId }, now)
+    }
+    catch {
+      return { status: 503, body: { error: 'Не удалось проверить или выдать доступ. Попробуйте позже.' } }
+    }
+    if (!result.ok) {
+      const message = result.error === 'contact_not_in_company' && !deps.enforceContactRole
+        ? 'Контакт не привязан к этой компании'
+        : ERRORS[result.error]
+      return { status: 409, body: { error: message } }
+    }
     deps.forgetAccess(result.accessId)
     await deps.onIssued?.(req.companyId).catch(e => console.error(`[company-tab] client deal ${req.companyId}: ${(e as Error).name}`))
     return { status: 200, body: { key: result.key, expiresAt: result.expiresAt } }

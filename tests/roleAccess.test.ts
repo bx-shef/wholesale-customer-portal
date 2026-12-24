@@ -9,6 +9,8 @@ function setup(opts: { duplicate?: boolean, role?: boolean, fail?: boolean } = {
     contactInCompany: vi.fn(async () => true),
     getCompany: vi.fn(async () => ({ id: 7, title: 'Точка', onecGuid: G(1), assignedById: 1 })),
     upsertAccess: vi.fn(async () => 77),
+    upsertAccessFull: vi.fn(async () => 77),
+    revokeAccessFull: vi.fn(async () => 1),
   } as unknown as AccessDirectory
   const call: B24Call = vi.fn(async (method, params) => {
     if (method === 'crm.company.contact.items.get') return opts.duplicate ? [{ CONTACT_ID: 5 }, { CONTACT_ID: 6 }] : [{ CONTACT_ID: 5 }]
@@ -25,21 +27,31 @@ describe('выдача ключа с ролью 1С', () => {
     const s = setup()
     expect(await issueAccessKey(s.dir, { contactId: 5, companyId: 7 })).toMatchObject({ ok: true, accessId: 77 })
     expect(s.roleContactGuids).toHaveBeenCalledWith(G(1), G(3))
-    expect(s.base.upsertAccess).toHaveBeenCalledTimes(1)
+    expect(s.base.upsertAccessFull).toHaveBeenCalledTimes(1)
     const denied = setup({ role: false })
     expect(await issueAccessKey(denied.dir, { contactId: 5, companyId: 7 })).toEqual({ ok: false, error: 'contact_not_in_company' })
-    expect(denied.base.upsertAccess).not.toHaveBeenCalled()
+    expect(denied.base.upsertAccessFull).not.toHaveBeenCalled()
+  })
+  it('ошибочная компания или чужая связь не разрешают выдачу', async () => {
+    const wrong = setup()
+    wrong.base.getCompany = async () => ({ id: 8, title: 'Другая', onecGuid: G(1), assignedById: 1 })
+    await expect(issueAccessKey(wrong.dir, { contactId: 5, companyId: 7 })).rejects.toThrow('company identity mismatch')
+    expect(wrong.base.upsertAccessFull).not.toHaveBeenCalled()
+    const unlinked = setup()
+    unlinked.base.contactInCompany = async () => false
+    expect(await issueAccessKey(unlinked.dir, { contactId: 5, companyId: 7 })).toEqual({ ok: false, error: 'contact_not_in_company' })
+    expect(unlinked.roleContactGuids).not.toHaveBeenCalled()
   })
   it('дубликат связи не позволяет выдать ключ ни одной карточке', async () => {
     const s = setup({ duplicate: true })
     expect(await issueAccessKey(s.dir, { contactId: 5, companyId: 7 })).toEqual({ ok: false, error: 'contact_not_in_company' })
     expect(s.roleContactGuids).not.toHaveBeenCalled()
-    expect(s.base.upsertAccess).not.toHaveBeenCalled()
+    expect(s.base.upsertAccessFull).not.toHaveBeenCalled()
   })
   it('сбой 1С запрещает выдачу; старый режим сохраняется до настройки роли', async () => {
     const s = setup({ fail: true })
     await expect(issueAccessKey(s.dir, { contactId: 5, companyId: 7 })).rejects.toThrow('1C unavailable')
-    expect(s.base.upsertAccess).not.toHaveBeenCalled()
+    expect(s.base.upsertAccessFull).not.toHaveBeenCalled()
     const plain = roleAccessDirectory(s.base, { roleGuid: '', call: s.call, onec: () => { throw new Error('not called') } })
     expect(plain).toBe(s.base)
   })

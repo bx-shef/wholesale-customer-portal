@@ -5,7 +5,7 @@ import { assertGuid, EMPTY_REF, type ODataClient } from './onecOdata'
 import { OnecError } from './onec'
 
 const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-const roleRow = z.object({ РольКонтактногоЛица_Key: z.string().regex(GUID) })
+const roleRow = z.object({ Ref_Key: z.string().regex(GUID), РольКонтактногоЛица_Key: z.string().regex(GUID) })
 const contactRow = z.object({
   Ref_Key: z.string().regex(GUID),
   Owner_Key: z.string().regex(GUID),
@@ -59,6 +59,7 @@ export async function onecContactsWithRole(
       const row = parsed.data
       const contact = row.Ref_Key.toLowerCase()
       if (row.Owner_Key.toLowerCase() !== partner || contact === EMPTY_REF || seen.has(contact)) throw new OnecError('contract', '1C contact role: filter or identity mismatch')
+      if (row.РолиКонтактногоЛица.some(r => r.Ref_Key.toLowerCase() !== contact)) throw new OnecError('contract', '1C contact role: nested identity mismatch')
       seen.add(contact)
       const from = dateLimit(row.ДатаРегистрацииСвязи)
       const to = dateLimit(row.ДатаПрекращенияСвязи)

@@ -34,6 +34,10 @@ export interface CompanyInfo {
 export interface AccessDirectory {
   findContactIds(login: NormalizedLogin): Promise<number[]>
   listAccessByContacts(contactIds: number[]): Promise<AccessRecord[]>
+  /** Полный список доступов компании; ошибки и неполные страницы не скрываем. */
+  listCompanyAccess?(companyId: number): Promise<AccessRecord[]>
+  upsertAccessFull?(contactId: number, companyId: number, keyHash: string, expiresAt: Date | null): Promise<number>
+  revokeAccessFull?(contactId: number, companyId: number): Promise<number>
   getAccess(id: number): Promise<AccessRecord | null>
   getCompany(id: number): Promise<CompanyInfo | null>
   markLogin(accessId: number, at: Date): Promise<void>
@@ -103,7 +107,29 @@ export function createB24AccessDirectory(call: B24Call): AccessDirectory {
   })
   const select = (m: AccessMeta) => ['id', 'contactId', 'companyId', ...Object.values(m.fields)]
 
+  /** Пагинация по ID не зависит от скрытого SDK поля next; фильтр и порядок перепроверяются. */
+  async function listCompanyAccess(companyId: number): Promise<AccessRecord[]> {
+    const m = await getMeta()
+    const result: AccessRecord[] = []
+    let lastId = 0
+    for (let page = 0; page < 40; page++) {
+      const response = await call('crm.item.list', { entityTypeId: m.entityTypeId, filter: { companyId, '>id': lastId }, order: { id: 'ASC' }, select: select(m) }) as { items?: unknown }
+      if (!response || !Array.isArray(response.items) || response.items.length > 50) throw new Error('CRM access list invalid')
+      if (response.items.length === 0) return result
+      for (const item of response.items) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) throw new Error('CRM access record invalid')
+        const record = toRecord(m, item as Record<string, unknown>)
+        if (!Number.isSafeInteger(record.id) || record.id <= lastId || record.companyId !== companyId || !Number.isSafeInteger(record.contactId) || record.contactId <= 0) throw new Error('CRM access filter or order mismatch')
+        lastId = record.id
+        result.push(record)
+      }
+    }
+    throw new Error('CRM access list exceeds page limit')
+  }
+
   return {
+    listCompanyAccess,
+
     async findContactIds(login) {
       // Телефон — в обеих записях: как CRM хранит «+», документация метода не уточняет.
       const values = login.kind === 'PHONE' ? [login.value, `+${login.value}`] : [login.value]
@@ -157,32 +183,43 @@ export function createB24AccessDirectory(call: B24Call): AccessDirectory {
 
     async upsertAccess(contactId, companyId, keyHash, expiresAt) {
       const m = await getMeta()
-      const fields = {
-        [m.fields.keyHash]: keyHash,
-        [m.fields.status]: ACCESS_STATUS.active,
-        [m.fields.expiresAt]: expiresAt ? expiresAt.toISOString() : '',
-      }
+      const fields = { [m.fields.keyHash]: keyHash, [m.fields.status]: ACCESS_STATUS.active, [m.fields.expiresAt]: expiresAt ? expiresAt.toISOString() : '' }
       const existing = (await this.listAccessByContacts([contactId])).find(r => r.companyId === companyId)
       if (existing) {
         await call('crm.item.update', { entityTypeId: m.entityTypeId, id: existing.id, fields })
         return existing.id
       }
-      const { item } = await call('crm.item.add', {
-        entityTypeId: m.entityTypeId,
-        fields: { title: `Доступ в ЛК: контакт ${contactId}`, contactId, companyId, ...fields },
-      }) as { item: { id: number } }
+      const { item } = await call('crm.item.add', { entityTypeId: m.entityTypeId, fields: { title: `Доступ в ЛК: контакт ${contactId}`, contactId, companyId, ...fields } }) as { item: { id: number } }
       return Number(item.id)
     },
 
     async revokeAccess(contactId, companyId) {
       const m = await getMeta()
       const records = (await this.listAccessByContacts([contactId])).filter(r => r.companyId === companyId && r.status !== ACCESS_STATUS.revoked)
-      for (const r of records) {
-        await call('crm.item.update', { entityTypeId: m.entityTypeId, id: r.id, fields: { [m.fields.status]: ACCESS_STATUS.revoked } })
-      }
+      for (const r of records) await call('crm.item.update', { entityTypeId: m.entityTypeId, id: r.id, fields: { [m.fields.status]: ACCESS_STATUS.revoked } })
       return records.length
     },
 
+    async upsertAccessFull(contactId, companyId, keyHash, expiresAt) {
+      const m = await getMeta()
+      const fields = { [m.fields.keyHash]: keyHash, [m.fields.status]: ACCESS_STATUS.active, [m.fields.expiresAt]: expiresAt ? expiresAt.toISOString() : '' }
+      const matches = (await listCompanyAccess(companyId)).filter(r => r.contactId === contactId)
+      if (matches.length > 1) throw new Error('CRM access records ambiguous')
+      const existing = matches[0]
+      if (existing) {
+        await call('crm.item.update', { entityTypeId: m.entityTypeId, id: existing.id, fields })
+        return existing.id
+      }
+      const { item } = await call('crm.item.add', { entityTypeId: m.entityTypeId, fields: { title: `Доступ в ЛК: контакт ${contactId}`, contactId, companyId, ...fields } }) as { item: { id: number } }
+      return Number(item.id)
+    },
+
+    async revokeAccessFull(contactId, companyId) {
+      const m = await getMeta()
+      const records = (await listCompanyAccess(companyId)).filter(r => r.contactId === contactId && r.status !== ACCESS_STATUS.revoked)
+      for (const r of records) await call('crm.item.update', { entityTypeId: m.entityTypeId, id: r.id, fields: { [m.fields.status]: ACCESS_STATUS.revoked } })
+      return records.length
+    },
     async contactInCompany(contactId, companyId) {
       const result = await call('crm.contact.company.items.get', { id: contactId }) as { COMPANY_ID: number | string }[]
       return Array.isArray(result) && result.some(r => Number(r.COMPANY_ID) === companyId)

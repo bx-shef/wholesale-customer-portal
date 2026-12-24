@@ -57,6 +57,8 @@ async function load() {
     hasGuid.value = r.hasGuid !== false
   }
   catch (e) {
+    contacts.value = []
+    revocable.value = []
     error.value = message(e)
   }
   finally {
