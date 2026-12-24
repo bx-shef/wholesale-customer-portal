@@ -59,6 +59,9 @@ async function load() {
   catch (e) {
     contacts.value = []
     revocable.value = []
+    roleUnavailable.value = false
+    roleRequired.value = false
+    hasGuid.value = true
     error.value = message(e)
   }
   finally {
