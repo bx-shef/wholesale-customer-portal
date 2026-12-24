@@ -175,7 +175,10 @@ export function mapClients(src: ClientSources, today: string, stats = emptyClien
     if (!zoneName) stats.noZone++
     const blocked = src.blocked.has(guid)
     if (blocked) stats.blocked++
-    const addresses = (contacts.get(guid) ?? []).map((c) => {
+    // Вид «Адрес доставки» из справочника 1С ALGENA; прочие адреса оставляем только как запасной вариант.
+    const partnerContacts = contacts.get(guid) ?? []
+    const deliveryContacts = partnerContacts.filter(c => ref(c.Вид_Key) === 'f442b76e-be7a-11e5-93ed-00226408a4de')
+    const addresses = (deliveryContacts.length ? deliveryContacts : partnerContacts).map((c) => {
       const text = (c.Представление ?? '').trim()
       return { guid: addressGuid(guid, ref(c.Вид_Key) ?? '', `${(c.Город ?? '').trim()}|${text}`), city: (c.Город ?? '').trim(), address: text } satisfies z.infer<typeof DeliveryAddress>
     })
@@ -194,7 +197,7 @@ export function mapClients(src: ClientSources, today: string, stats = emptyClien
       managerEmail: '',
       contract: picked[0] ?? null,
       contracts: picked,
-      // Пока все адреса партнёра: какой вид — «адрес доставки», покажет стенд (ответ 1С 2026-10-20).
+      // Адреса доставки партнёра; если вида нет — доступные адреса как раньше.
       deliveryAddresses: unique,
       changedAt: '',
       deleted: p.DeletionMark === true,

@@ -102,6 +102,22 @@ describe('заказ по OData: запись', () => {
     await expect(createOdataOrder(none.client, req(), opts)).rejects.toThrow('client has no counterparty')
   })
 
+  it('три точки: заказ каждой содержит своего партнёра, соглашение и адрес при общем контрагенте', async () => {
+    for (const n of [1, 2, 3]) {
+      const partner = G(n)
+      const agreement = G(100 + n)
+      const address = `Адрес точки ${n}`
+      const t = onec({ extra: {
+        Catalog_СоглашенияСКлиентами: [{ Ref_Key: agreement, Статус: 'Действует', Партнер_Key: partner, Валюта_Key: G(40), Договор_Key: G(4), Организация_Key: G(5), ВидЦен_Key: G(30) }],
+        Catalog_ДоговорыКонтрагентов: [{ Ref_Key: G(4), Контрагент_Key: G(8) }],
+        Catalog_Партнеры: [{ Ref_Key: partner }],
+        Catalog_Партнеры_КонтактнаяИнформация: [{ Ref_Key: partner, LineNumber: '1', Тип: 'Адрес', Вид_Key: G(60), Город: 'Минск', Представление: address }],
+      } })
+      const request = req({ clientGuid: partner, contractGuid: agreement, deliveryAddressGuid: addressGuid(partner, G(60), `Минск|${address}`) })
+      await createOdataOrder(t.client, request, opts)
+      expect(t.calls.find(c => c.method === 'POST')!.body).toMatchObject({ Партнер_Key: partner, Соглашение_Key: agreement, Контрагент_Key: G(8), АдресДоставки: address })
+    }
+  })
   it('пишет документ непроведённым: не проводит, резерв — количество (резервирует 1С при проведении)', async () => {
     const t = onec()
     const r = await createOdataOrder(t.client, req(), opts)
