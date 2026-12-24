@@ -104,7 +104,15 @@ export async function runTabAction(req: TabRequest, deps: TabDeps, now = new Dat
   }
 
   if (req.action === 'list') {
-    const candidates = await deps.listCompanyContacts(req.companyId, asUser)
+    let candidates: ContactInfo[] = []
+    let contactsUnavailable = false
+    try {
+      candidates = await deps.listCompanyContacts(req.companyId, asUser)
+    }
+    catch (e) {
+      if (!deps.enforceContactRole) throw e
+      contactsUnavailable = true
+    }
     const hasGuid = !!(await deps.dir.getCompany(req.companyId))?.onecGuid
     const records = deps.enforceContactRole
       ? await (deps.dir.listCompanyAccess?.(req.companyId) ?? Promise.reject(new Error('Full access list unavailable')))
@@ -117,9 +125,9 @@ export async function runTabAction(req: TabRequest, deps: TabDeps, now = new Dat
     if (!deps.enforceContactRole) return { status: 200, body: { contacts: visible, hasGuid } }
 
     const contacts: TabContact[] = []
-    let roleUnavailable = false
+    let roleUnavailable = contactsUnavailable
     try {
-      if (!deps.eligibleContactIds) throw new Error('Role filter unavailable')
+      if (contactsUnavailable || !deps.eligibleContactIds) throw new Error('Role filter unavailable')
       const allowedIds = new Set(await deps.eligibleContactIds(req.companyId, visible.map(c => c.id)))
       contacts.push(...visible.filter(contact => allowedIds.has(contact.id)))
     }
@@ -139,6 +147,13 @@ export async function runTabAction(req: TabRequest, deps: TabDeps, now = new Dat
   if (!req.contactId) return { status: 400, body: { error: 'Не выбран контакт' } }
 
   if (req.action === 'issue') {
+    if (deps.enforceContactRole) {
+      try {
+        const contact = await asUser('crm.contact.get', { id: req.contactId }) as { ID?: string | number } | null
+        if (!contact || Number(contact.ID) !== req.contactId) return denied
+      }
+      catch { return denied }
+    }
     let result: Awaited<ReturnType<typeof issueAccessKey>>
     try {
       result = await issueAccessKey(deps.dir, { contactId: req.contactId, companyId: req.companyId }, now)

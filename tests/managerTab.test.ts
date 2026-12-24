@@ -38,6 +38,7 @@ function portal({ assigned = 7, admin = false, me = 7 }: { assigned?: number, ad
     if (method === 'crm.company.get') return { ID: String(p.id), ASSIGNED_BY_ID: String(assigned) }
     if (method === 'user.current') return { ID: String(me) }
     if (method === 'user.admin') return admin
+    if (method === 'crm.contact.get') return { ID: String(p.id) }
     throw new Error(`unexpected ${method}`)
   })
 }
@@ -131,6 +132,20 @@ describe('вкладка компании: действия', () => {
     const d = deps({ dir, enforceContactRole: true, eligibleContactIds: async () => [], listCompanyContacts: async () => [] })
     const result = await runTabAction(req(), d, NOW)
     expect(result.body).toMatchObject({ contacts: [], revocable: [{ id: 88, name: 'Контакт 88', phones: [], emails: [], access: 'active' }] })
+  })
+  it('при недоступном контакте не выдаёт ключ, но даёт отозвать по ID', async () => {
+    const dir = fakeDir([rec()])
+    const userCall = vi.fn(async (_h: string, _a: string, method: string, params: Record<string, unknown>) => {
+      if (method === 'crm.company.get') return { ID: String(params.id), ASSIGNED_BY_ID: '7' }
+      if (method === 'user.current') return { ID: '7' }
+      if (method === 'crm.contact.get') throw new Error('ACCESS_DENIED')
+      throw new Error(`unexpected ${method}`)
+    })
+    const d = deps({ dir, userCall, enforceContactRole: true, listCompanyContacts: async () => { throw new Error('ACCESS_DENIED') } })
+    expect((await runTabAction(req(), d, NOW)).body).toMatchObject({ contacts: [], roleUnavailable: true, revocable: [{ id: 5, name: 'Контакт 5', access: 'active' }] })
+    expect((await runTabAction(req({ action: 'issue', contactId: 5 }), d, NOW)).status).toBe(403)
+    expect(dir.upsertAccess).not.toHaveBeenCalled()
+    expect((await runTabAction(req({ action: 'revoke', contactId: 5 }), d, NOW)).status).toBe(200)
   })
   it('список сразу говорит, что у компании нет GUID 1С', async () => {
     expect((await runTabAction(req(), deps({ dir: fakeDir([], { guid: null }) }), NOW)).body).toMatchObject({ hasGuid: false })
