@@ -33,12 +33,14 @@ function fixture(opts: { duplicate?: boolean, outage?: boolean } = {}) {
     if (method === 'crm.contact.get') return { ID: params.id, ORIGINATOR_ID: 'ONE_C', ORIGIN_ID: G(Number(params.id) === 5 || opts.duplicate ? 2 : 4) }
     throw new Error('Неожиданный вызов CRM')
   }
+  let roleActive = true
   const source = { list: async () => {
     if (opts.outage) throw new Error('1С недоступна')
-    return [2, 4].map(id => ({ Ref_Key: G(id), Owner_Key: G(1), DeletionMark: false, ДатаРегистрацииСвязи: '2020-01-01T00:00:00', ДатаПрекращенияСвязи: '0001-01-01T00:00:00', РолиКонтактногоЛица: [{ Ref_Key: G(id), РольКонтактногоЛица_Key: G(id === 2 ? 3 : 9) }] }))
+    return [2, 4].map(id => ({ Ref_Key: G(id), Owner_Key: G(1), DeletionMark: false, ДатаРегистрацииСвязи: '2020-01-01T00:00:00', ДатаПрекращенияСвязи: '0001-01-01T00:00:00', РолиКонтактногоЛица: [{ Ref_Key: G(id), РольКонтактногоЛица_Key: G(id === 2 && roleActive ? 3 : 9) }] }))
   } }
-  const dir = roleAccessDirectory(base, { roleGuid: G(3), call, onec: () => ({ roleContactGuids: (partnerGuid: string, roleGuid: string) => onecContactsWithRole(source as never, { partnerGuid, roleGuid, today: '2026-12-24' }) }) as never })
-  const deps: TabDeps = {
+  const deps = (): TabDeps => {
+    const dir = roleAccessDirectory(base, { roleGuid: G(3), call, onec: () => ({ roleContactGuids: (partnerGuid: string, roleGuid: string) => onecContactsWithRole(source as never, { partnerGuid, roleGuid, today: '2026-12-24' }) }) as never })
+  return {
     allowedHosts: ['test.example'],
     enforceContactRole: true,
     eligibleContactIds: dir.eligibleContactIds,
@@ -52,30 +54,38 @@ function fixture(opts: { duplicate?: boolean, outage?: boolean } = {}) {
     listCompanyContacts: async () => [5, 6].map(id => ({ id, name: `Тестовый контакт ${id}`, phones: [], emails: [] })),
     forgetAccess: vi.fn(),
   }
-  return { deps, records, write, revoke }
+  }
+  return { deps, records, write, revoke, removeRole: () => { roleActive = false } }
 }
 
 describe('сквозная проверка выдачи по роли на тестовых данных', () => {
   it('показывает роль 1С, выдаёт ключ только подходящему контакту и отзывает его', async () => {
     const f = fixture()
-    expect((await runTabAction(request('list'), f.deps, now)).body).toMatchObject({ contacts: [{ id: 5 }], roleUnavailable: false })
-    expect((await runTabAction(request('issue', 6), f.deps, now)).status).toBe(409)
+    expect((await runTabAction(request('list'), f.deps(), now)).body).toMatchObject({ contacts: [{ id: 5 }], roleUnavailable: false })
+    expect((await runTabAction(request('issue', 6), f.deps(), now)).status).toBe(409)
     expect(f.write).not.toHaveBeenCalled()
-    const issued = await runTabAction(request('issue', 5), f.deps, now)
+    const issued = await runTabAction(request('issue', 5), f.deps(), now)
     expect(issued.status).toBe(200)
     expect(f.records).toHaveLength(1)
     expect(await verifyAccessKey((issued.body as { key: string }).key, f.records[0]!.keyHash)).toBe(true)
-    expect((await runTabAction(request('revoke', 5), f.deps, now)).body).toEqual({ revoked: 1 })
+    expect((await runTabAction(request('revoke', 5), f.deps(), now)).body).toEqual({ revoked: 1 })
     expect(f.records[0]!.status).toBe('revoked')
+  })
+  it('перепроверяет роль при выдаче, если её сняли после открытия списка', async () => {
+    const f = fixture()
+    expect((await runTabAction(request('list'), f.deps(), now)).body).toMatchObject({ contacts: [{ id: 5 }] })
+    f.removeRole()
+    expect((await runTabAction(request('issue', 5), f.deps(), now)).status).toBe(409)
+    expect(f.write).not.toHaveBeenCalled()
   })
   it('не выдаёт доступ ни при дубле, ни при недоступности 1С', async () => {
     const duplicate = fixture({ duplicate: true })
-    expect((await runTabAction(request('list'), duplicate.deps, now)).body).toMatchObject({ contacts: [] })
-    expect((await runTabAction(request('issue', 5), duplicate.deps, now)).status).toBe(409)
+    expect((await runTabAction(request('list'), duplicate.deps(), now)).body).toMatchObject({ contacts: [] })
+    expect((await runTabAction(request('issue', 5), duplicate.deps(), now)).status).toBe(409)
     expect(duplicate.write).not.toHaveBeenCalled()
     const outage = fixture({ outage: true })
-    expect((await runTabAction(request('list'), outage.deps, now)).body).toMatchObject({ contacts: [], roleUnavailable: true })
-    expect((await runTabAction(request('issue', 5), outage.deps, now)).status).toBe(503)
+    expect((await runTabAction(request('list'), outage.deps(), now)).body).toMatchObject({ contacts: [], roleUnavailable: true })
+    expect((await runTabAction(request('issue', 5), outage.deps(), now)).status).toBe(503)
     expect(outage.write).not.toHaveBeenCalled()
   })
 })
