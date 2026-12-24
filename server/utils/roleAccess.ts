@@ -10,6 +10,17 @@ export function roleAccessDirectory(base: AccessDirectory, deps: { roleGuid: str
   if (!deps.roleGuid) return base
   // Кэш только на один запрос: дубли проверяем по всем контактам компании; при выдаче запрашиваем заново.
   const links = new Map<number, Promise<Map<number, string | null>>>()
+  const roles = new Map<string, Promise<Set<string>>>()
+  function roleContacts(partnerGuid: string): Promise<Set<string>> {
+    let pending = roles.get(partnerGuid)
+    if (!pending) {
+      const onec = deps.onec()
+      if (!onec.roleContactGuids) throw new Error('1C contact role check unavailable')
+      pending = onec.roleContactGuids(partnerGuid, deps.roleGuid).then(ids => new Set(ids))
+      roles.set(partnerGuid, pending)
+    }
+    return pending
+  }
   function contactLinks(companyId: number): Promise<Map<number, string | null>> {
     let pending = links.get(companyId)
     if (!pending) {
@@ -46,9 +57,7 @@ export function roleAccessDirectory(base: AccessDirectory, deps: { roleGuid: str
       const contacts = await contactLinks(companyId)
       const guid = contacts.get(contactId)
       if (!guid || [...contacts.values()].filter(value => value === guid).length !== 1) return false
-      const onec = deps.onec()
-      if (!onec.hasContactRole) throw new Error('1C contact role check unavailable')
-      return onec.hasContactRole(company.onecGuid, guid, deps.roleGuid)
+      return (await roleContacts(company.onecGuid)).has(guid)
     },
   }
 }

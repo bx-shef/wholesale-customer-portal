@@ -15,16 +15,16 @@ function setup(opts: { duplicate?: boolean, role?: boolean, fail?: boolean } = {
     if (method === 'crm.contact.get') return { ID: params.id, ORIGINATOR_ID: 'ONE_C', ORIGIN_ID: Number(params.id) === 5 ? `CL_${G(2)}` : G(2) }
     throw new Error('unexpected method')
   })
-  const hasContactRole = vi.fn(async () => { if (opts.fail) throw new Error('1C unavailable'); return opts.role ?? true })
-  const dir = roleAccessDirectory(base, { roleGuid: G(3), call, onec: () => ({ hasContactRole }) as never })
-  return { dir, base, call, hasContactRole }
+  const roleContactGuids = vi.fn(async () => { if (opts.fail) throw new Error('1C unavailable'); return (opts.role ?? true) ? [G(2)] : [] })
+  const dir = roleAccessDirectory(base, { roleGuid: G(3), call, onec: () => ({ roleContactGuids }) as never })
+  return { dir, base, call, roleContactGuids }
 }
 
 describe('выдача ключа с ролью 1С', () => {
   it('проверяет принадлежность, точную роль и выдаёт ключ только разрешённому контакту', async () => {
     const s = setup()
     expect(await issueAccessKey(s.dir, { contactId: 5, companyId: 7 })).toMatchObject({ ok: true, accessId: 77 })
-    expect(s.hasContactRole).toHaveBeenCalledWith(G(1), G(2), G(3))
+    expect(s.roleContactGuids).toHaveBeenCalledWith(G(1), G(3))
     expect(s.base.upsertAccess).toHaveBeenCalledTimes(1)
     const denied = setup({ role: false })
     expect(await issueAccessKey(denied.dir, { contactId: 5, companyId: 7 })).toEqual({ ok: false, error: 'contact_not_in_company' })
@@ -33,7 +33,7 @@ describe('выдача ключа с ролью 1С', () => {
   it('дубликат связи не позволяет выдать ключ ни одной карточке', async () => {
     const s = setup({ duplicate: true })
     expect(await issueAccessKey(s.dir, { contactId: 5, companyId: 7 })).toEqual({ ok: false, error: 'contact_not_in_company' })
-    expect(s.hasContactRole).not.toHaveBeenCalled()
+    expect(s.roleContactGuids).not.toHaveBeenCalled()
     expect(s.base.upsertAccess).not.toHaveBeenCalled()
   })
   it('сбой 1С запрещает выдачу; старый режим сохраняется до настройки роли', async () => {

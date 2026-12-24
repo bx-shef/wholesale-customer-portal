@@ -32,28 +32,39 @@ function dateLimit(value: string): string | null {
   return date
 }
 
-/** Только точный контакт нужного партнёра с действующей связью и явно заданной ролью. */
-export async function onecContactHasRole(
+/** Список контактов партнёра с действующей ролью; страницы ограничены и проверяются целиком. */
+export async function onecContactsWithRole(
   client: Pick<ODataClient, 'list'>,
-  input: { partnerGuid: string, contactGuid: string, roleGuid: string, today: string },
-): Promise<boolean> {
+  input: { partnerGuid: string, roleGuid: string, today: string },
+): Promise<string[]> {
   const partner = assertGuid(input.partnerGuid).toLowerCase()
-  const contact = assertGuid(input.contactGuid).toLowerCase()
   const role = assertGuid(input.roleGuid).toLowerCase()
-  if ([partner, contact, role].includes(EMPTY_REF)) throw new OnecError('contract', '1C contact role: empty reference')
-  const rows = await client.list<unknown>('Catalog_КонтактныеЛицаПартнеров', {
-    $select: 'Ref_Key,Owner_Key,DeletionMark,ДатаРегистрацииСвязи,ДатаПрекращенияСвязи,РолиКонтактногоЛица',
-    $filter: `Ref_Key eq guid'${contact}' and Owner_Key eq guid'${partner}'`,
-    $top: 2,
-  }, undefined, true)
-  if (rows.length === 0) return false
-  if (rows.length !== 1) throw new OnecError('contract', '1C contact role: ambiguous contact')
-  const parsed = contactRow.safeParse(rows[0])
-  if (!parsed.success) throw new OnecError('contract', '1C contact role: invalid response')
-  const row = parsed.data
-  if (row.Ref_Key.toLowerCase() !== contact || row.Owner_Key.toLowerCase() !== partner) throw new OnecError('contract', '1C contact role: filter mismatch')
-  const from = dateLimit(row.ДатаРегистрацииСвязи)
-  const to = dateLimit(row.ДатаПрекращенияСвязи)
-  if (row.DeletionMark || (from && from > input.today) || (to && to < input.today)) return false
-  return row.РолиКонтактногоЛица.some(r => r.РольКонтактногоЛица_Key.toLowerCase() === role)
+  if ([partner, role].includes(EMPTY_REF)) throw new OnecError('contract', '1C contact role: empty reference')
+  const pageSize = 100
+  const maxPages = 20
+  const seen = new Set<string>()
+  const eligible: string[] = []
+  for (let page = 0; page < maxPages; page++) {
+    const rows = await client.list<unknown>('Catalog_КонтактныеЛицаПартнеров', {
+      $select: 'Ref_Key,Owner_Key,DeletionMark,ДатаРегистрацииСвязи,ДатаПрекращенияСвязи,РолиКонтактногоЛица',
+      $filter: `Owner_Key eq guid'${partner}'`,
+      $orderby: 'Ref_Key',
+      $top: pageSize,
+      $skip: page * pageSize,
+    }, undefined, true)
+    if (rows.length > pageSize) throw new OnecError('contract', '1C contact role: oversized page')
+    for (const raw of rows) {
+      const parsed = contactRow.safeParse(raw)
+      if (!parsed.success) throw new OnecError('contract', '1C contact role: invalid response')
+      const row = parsed.data
+      const contact = row.Ref_Key.toLowerCase()
+      if (row.Owner_Key.toLowerCase() !== partner || contact === EMPTY_REF || seen.has(contact)) throw new OnecError('contract', '1C contact role: filter or identity mismatch')
+      seen.add(contact)
+      const from = dateLimit(row.ДатаРегистрацииСвязи)
+      const to = dateLimit(row.ДатаПрекращенияСвязи)
+      if (!row.DeletionMark && (!from || from <= input.today) && (!to || to >= input.today) && row.РолиКонтактногоЛица.some(r => r.РольКонтактногоЛица_Key.toLowerCase() === role)) eligible.push(contact)
+    }
+    if (rows.length < pageSize) return eligible
+  }
+  throw new OnecError('contract', '1C contact role: too many pages')
 }
