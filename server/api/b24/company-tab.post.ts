@@ -1,6 +1,7 @@
 // Вкладка «Личный кабинет» в карточке компании: список контактов, выдача и отзыв ключа.
 // Авторизация — токен фрейма сотрудника, проверенный порталом (server/utils/managerTab.ts).
 import { listCompanyContacts } from '../../services/b24Access'
+import { useRoleAccessDirectory } from '../../utils/roleAccess'
 import { allowedHosts, normalizeHost, runTabAction, tabRequestSchema } from '../../utils/managerTab'
 import { portalUserCall } from '../../utils/portalUserCall'
 import { loadAppAuth } from '../../utils/b24AppAuth'
@@ -20,7 +21,8 @@ export default defineEventHandler(async (event) => {
   const result = await runTabAction(parsed.data, {
     allowedHosts: hosts,
     userCall: portalUserCall,
-    dir: useAccessDirectory(),
+    dir: useRoleAccessDirectory(),
+    enforceContactRole: !!env.onecAccessRoleGuid,
     listCompanyContacts: (id, call) => listCompanyContacts(call, id),
     forgetAccess: forgetAccessCheck,
     onIssued: ensureClientDealAfterIssue,

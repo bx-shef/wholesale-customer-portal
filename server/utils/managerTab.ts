@@ -31,6 +31,8 @@ export interface ContactInfo { id: number, name: string, phones: string[], email
 export interface TabDeps {
   /** Хосты портала, чьим токенам верим: без списка любой Битрикс24 подсунул бы свой токен. */
   allowedHosts: string[]
+  /** Показывать только контакты с разрешённой ролью 1С. */
+  enforceContactRole?: boolean
   userCall: UserCall
   dir: AccessDirectory
   /** Контакты компании с телефонами и почтой — через переданный вызов (токен сотрудника). */
@@ -75,7 +77,7 @@ export function accessState(r: AccessRecord | undefined, now: Date): TabContact[
 }
 
 const ERRORS = {
-  contact_not_in_company: 'Контакт не привязан к этой компании',
+  contact_not_in_company: 'Контакт не привязан к компании или не имеет требуемой роли',
   company_without_guid: 'У компании нет GUID 1С — она ещё не пришла из 1С',
   bad_ttl: 'Неверный срок действия',
 } as const
@@ -101,7 +103,11 @@ export async function runTabAction(req: TabRequest, deps: TabDeps, now = new Dat
   }
 
   if (req.action === 'list') {
-    const contacts = await deps.listCompanyContacts(req.companyId, asUser)
+    const candidates = await deps.listCompanyContacts(req.companyId, asUser)
+    const contacts: ContactInfo[] = []
+    for (const contact of candidates) {
+      if (!deps.enforceContactRole || await deps.dir.contactInCompany(contact.id, req.companyId)) contacts.push(contact)
+    }
     // GUID 1С — сразу при открытии: без него выдать ключ нельзя, и узнавать это по клику поздно.
     const hasGuid = !!(await deps.dir.getCompany(req.companyId))?.onecGuid
     const records = (await deps.dir.listAccessByContacts(contacts.map(c => c.id))).filter(r => r.companyId === req.companyId)
