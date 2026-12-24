@@ -33,6 +33,7 @@ export function envWarnings(source: Record<string, string | undefined>): string[
       out.push(`${u}: не адрес (ожидается https://…)`)
     }
   }
+  if (v('ONEC_ACCESS_ROLE_GUID') && (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v('ONEC_ACCESS_ROLE_GUID')) || /^0{8}(-0{4}){3}-0{12}$/.test(v('ONEC_ACCESS_ROLE_GUID')))) out.push('ONEC_ACCESS_ROLE_GUID: ожидается непустой GUID роли 1С')
   if (v('DELIVERY_SCHEDULE')) for (const w of parseScheduleEnv(v('DELIVERY_SCHEDULE')).warnings) out.push(`DELIVERY_SCHEDULE: ${w}`)
   for (const [name, raw] of Object.entries(source)) {
     if (/^SYNC_\w+$/.test(name) && raw?.trim() && !/^\d+$/.test(raw.trim())) out.push(`${name}: ожидается целое число — сейчас взято значение по умолчанию`)
