@@ -1,7 +1,7 @@
 /** Проверка роли контактного лица 1С перед выдачей доступа в кабинет. */
 import { z } from 'zod'
 import { ONEC_ORIGINATOR } from '../../shared/onecLink'
-import { assertGuid, type ODataClient } from './onecOdata'
+import { assertGuid, EMPTY_REF, type ODataClient } from './onecOdata'
 import { OnecError } from './onec'
 
 const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -19,7 +19,7 @@ const contactRow = z.object({
 export function contactOnecGuid(contact: Record<string, unknown>): string | null {
   if (contact.ORIGINATOR_ID !== ONEC_ORIGINATOR) return null
   const id = String(contact.ORIGIN_ID ?? '').trim().replace(/^CL_/i, '')
-  return GUID.test(id) ? id.toLowerCase() : null
+  return GUID.test(id) && id.toLowerCase() !== EMPTY_REF ? id.toLowerCase() : null
 }
 
 /** Даты 1С: пустая дата 0001-01-01 означает отсутствие ограничения. */
@@ -40,6 +40,7 @@ export async function onecContactHasRole(
   const partner = assertGuid(input.partnerGuid).toLowerCase()
   const contact = assertGuid(input.contactGuid).toLowerCase()
   const role = assertGuid(input.roleGuid).toLowerCase()
+  if ([partner, contact, role].includes(EMPTY_REF)) throw new OnecError('contract', '1C contact role: empty reference')
   const rows = await client.list<unknown>('Catalog_КонтактныеЛицаПартнеров', {
     $select: 'Ref_Key,Owner_Key,DeletionMark,ДатаРегистрацииСвязи,ДатаПрекращенияСвязи,РолиКонтактногоЛица',
     $filter: `Ref_Key eq guid'${contact}' and Owner_Key eq guid'${partner}'`,

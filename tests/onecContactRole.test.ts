@@ -12,6 +12,7 @@ describe('контакт и роль 1С', () => {
     expect(contactOnecGuid({ ORIGINATOR_ID: 'ONE_C', ORIGIN_ID: G(2).toUpperCase() })).toBe(G(2))
     expect(contactOnecGuid({ ORIGINATOR_ID: 'OTHER', ORIGIN_ID: G(2) })).toBeNull()
     expect(contactOnecGuid({ ORIGINATOR_ID: 'ONE_C', ORIGIN_ID: 'CL_not-a-guid' })).toBeNull()
+    expect(contactOnecGuid({ ORIGINATOR_ID: 'ONE_C', ORIGIN_ID: G(0) })).toBeNull()
   })
   it('разрешает только действующую связь партнёра с нужной ролью', async () => {
     expect(await onecContactHasRole(source([row()]), input)).toBe(true)
@@ -19,6 +20,7 @@ describe('контакт и роль 1С', () => {
       expect(await onecContactHasRole(source([r]), input)).toBe(false)
     }
     expect(await onecContactHasRole(source([]), input)).toBe(false)
+    await expect(onecContactHasRole(source([row()]), { ...input, roleGuid: G(0) })).rejects.toMatchObject({ kind: 'contract' })
   })
   it('ошибка фильтра, повреждённый ответ или несколько строк не дают выдать доступ', async () => {
     for (const rows of [[row({ Owner_Key: G(8) })], [row({ Ref_Key: G(9) })], [row({ РолиКонтактногоЛица: undefined })], [row(), row()]]) {
