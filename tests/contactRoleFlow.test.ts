@@ -3,6 +3,7 @@ import type { AccessDirectory, AccessRecord, B24Call } from '../server/services/
 import { onecContactsWithRole } from '../server/services/onecContactRole'
 import { roleAccessDirectory } from '../server/utils/roleAccess'
 import { runTabAction, type TabDeps, type TabRequest } from '../server/utils/managerTab'
+import { verifyAccessKey } from '../server/utils/accessKeys'
 
 const G = (n: number) => `00000000-0000-0000-0000-${String(n).padStart(12, '0')}`
 const now = new Date('2026-12-24T12:00:00Z')
@@ -63,7 +64,7 @@ describe('сквозная проверка выдачи по роли на те
     const issued = await runTabAction(request('issue', 5), f.deps, now)
     expect(issued.status).toBe(200)
     expect(f.records).toHaveLength(1)
-    expect(f.records[0]!.keyHash).not.toBe((issued.body as { key: string }).key)
+    expect(await verifyAccessKey((issued.body as { key: string }).key, f.records[0]!.keyHash)).toBe(true)
     expect((await runTabAction(request('revoke', 5), f.deps, now)).body).toEqual({ revoked: 1 })
     expect(f.records[0]!.status).toBe('revoked')
   })
