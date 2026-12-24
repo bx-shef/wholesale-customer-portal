@@ -40,20 +40,20 @@ function fixture(opts: { duplicate?: boolean, outage?: boolean } = {}) {
   } }
   const deps = (): TabDeps => {
     const dir = roleAccessDirectory(base, { roleGuid: G(3), call, onec: () => ({ roleContactGuids: (partnerGuid: string, roleGuid: string) => onecContactsWithRole(source as never, { partnerGuid, roleGuid, today: '2026-12-24' }) }) as never })
-  return {
-    allowedHosts: ['test.example'],
-    enforceContactRole: true,
-    eligibleContactIds: dir.eligibleContactIds,
-    dir,
-    userCall: async (_host, _auth, method, params) => {
-      if (method === 'crm.company.get') return { ID: params.id, ASSIGNED_BY_ID: 7 }
-      if (method === 'user.current') return { ID: 7 }
-      if (method === 'crm.contact.get') return { ID: params.id }
-      throw new Error('Неожиданный вызов сотрудника')
-    },
-    listCompanyContacts: async () => [5, 6].map(id => ({ id, name: `Тестовый контакт ${id}`, phones: [], emails: [] })),
-    forgetAccess: vi.fn(),
-  }
+    return {
+      allowedHosts: ['test.example'],
+      enforceContactRole: true,
+      eligibleContactIds: dir.eligibleContactIds,
+      dir,
+      userCall: async (_host, _auth, method, params) => {
+        if (method === 'crm.company.get') return { ID: params.id, ASSIGNED_BY_ID: 7 }
+        if (method === 'user.current') return { ID: 7 }
+        if (method === 'crm.contact.get') return { ID: params.id }
+        throw new Error('Неожиданный вызов сотрудника')
+      },
+      listCompanyContacts: async () => [5, 6].map(id => ({ id, name: `Тестовый контакт ${id}`, phones: [], emails: [] })),
+      forgetAccess: vi.fn(),
+    }
   }
   return { deps, records, write, revoke, removeRole: () => { roleActive = false } }
 }
