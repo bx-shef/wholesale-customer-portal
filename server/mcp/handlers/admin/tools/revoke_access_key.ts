@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { useRoleAccessDirectory } from '../../../../utils/roleAccess'
 
 // Отозвать доступ контакта к ЛК компании: новые входы и уже открытые сессии закрываются сразу.
 export default defineMcpTool({
@@ -9,7 +10,7 @@ export default defineMcpTool({
     companyId: z.number().int().positive(),
   },
   handler: async ({ contactId, companyId }) => {
-    const revoked = await useAccessDirectory().revokeAccess(contactId, companyId)
+    const revoked = await useRoleAccessDirectory().revokeAccess(contactId, companyId)
     forgetAccessCheck()
     return { content: [{ type: 'text' as const, text: JSON.stringify({ revoked }) }] }
   },

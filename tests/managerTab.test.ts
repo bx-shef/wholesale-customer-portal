@@ -126,6 +126,12 @@ describe('вкладка компании: действия', () => {
     const d = deps({ dir, enforceContactRole: true, eligibleContactIds: async () => [], listCompanyContacts: async () => all })
     expect((await runTabAction(req(), d, NOW)).body).toMatchObject({ contacts: [], revocable: [{ id: 25, access: 'active' }] })
   })
+  it('действующий ключ отвязанного или скрытого контакта доступен для отзыва без раскрытия данных', async () => {
+    const dir = fakeDir([rec({ id: 50, contactId: 88 })])
+    const d = deps({ dir, enforceContactRole: true, eligibleContactIds: async () => [], listCompanyContacts: async () => [] })
+    const result = await runTabAction(req(), d, NOW)
+    expect(result.body).toMatchObject({ contacts: [], revocable: [{ id: 88, name: 'Контакт 88', phones: [], emails: [], access: 'active' }] })
+  })
   it('список сразу говорит, что у компании нет GUID 1С', async () => {
     expect((await runTabAction(req(), deps({ dir: fakeDir([], { guid: null }) }), NOW)).body).toMatchObject({ hasGuid: false })
   })

@@ -48,6 +48,12 @@ describe('выдача ключа с ролью 1С', () => {
     expect(s.roleContactGuids).not.toHaveBeenCalled()
     expect(s.base.upsertAccessFull).not.toHaveBeenCalled()
   })
+  it('административный отзыв использует полный список и не зависит от 1С', async () => {
+    const s = setup({ fail: true })
+    expect(await s.dir.revokeAccess(5, 7)).toBe(1)
+    expect(s.base.revokeAccessFull).toHaveBeenCalledWith(5, 7)
+    expect(s.roleContactGuids).not.toHaveBeenCalled()
+  })
   it('сбой 1С запрещает выдачу; старый режим сохраняется до настройки роли', async () => {
     const s = setup({ fail: true })
     await expect(issueAccessKey(s.dir, { contactId: 5, companyId: 7 })).rejects.toThrow('1C unavailable')

@@ -129,7 +129,11 @@ export async function runTabAction(req: TabRequest, deps: TabDeps, now = new Dat
       contacts.length = 0
     }
     const allowed = new Set(contacts.map(c => c.id))
-    const revocable = visible.filter(c => c.access === 'active' && !allowed.has(c.id))
+    const shown = new Map(visible.map(c => [c.id, c]))
+    const revocableIds = new Set(records.filter(r => accessState(r, now) === 'active' && !allowed.has(r.contactId)).map(r => r.contactId))
+    const revocable = [...revocableIds].map((id): TabContact => shown.get(id) ?? {
+      id, name: `Контакт ${id}`, phones: [], emails: [], access: 'active', expiresAt: null,
+    })
     return { status: 200, body: { contacts, hasGuid, roleRequired: true, roleUnavailable, revocable } }
   }
   if (!req.contactId) return { status: 400, body: { error: 'Не выбран контакт' } }
