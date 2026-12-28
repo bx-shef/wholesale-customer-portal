@@ -1,6 +1,6 @@
 # Обмен с 1С через OData
 
-> Last reviewed: 2026-12-08
+> Last reviewed: 2026-12-28
 
 ## Решение
 
