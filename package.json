@@ -23,7 +23,7 @@
   },
   "dependencies": {
     "@bitrix24/b24icons-vue": "^2.0.8",
-    "@bitrix24/b24jssdk": "^3.0.0",
+    "@bitrix24/b24jssdk": "^4.0.0",
     "@bitrix24/b24ui-nuxt": "^2.15.0",
     "@nuxt/content": "^3.16.2",
     "@nuxtjs/mcp-toolkit": "^0.24.3",
