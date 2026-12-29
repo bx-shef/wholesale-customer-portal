@@ -58,6 +58,55 @@ describe('индекс каталога', () => {
     expect(store.search({ section: g(900), sub: [g(999)] }).total).toBe(2)
   })
 
+  it('группы поиска считают всю выборку с фильтрами; каждая кнопка показывает свой точный раздел', async () => {
+    const db = new DatabaseSync(':memory:')
+    migrate(db)
+    const grouped = createCatalogStore(db, { hiddenSections: () => ['Скрытый'], filterProperties: () => ['Цвет'] })
+    const matching = (n: number, section: number, over: Partial<ItemT> = {}) =>
+      item(n, { name: 'Краска MAV', sectionGuid: g(section), properties: { Цвет: 'Белый' }, ...over })
+    const rows = [
+      ...Array.from({ length: 35 }, (_, i) => matching(i + 1, 901)),
+      matching(36, 902), matching(37, 902),
+      matching(38, 911), // Скрытый подраздел.
+      matching(39, 901, { brand: 'Other' }),
+      matching(40, 901, { properties: { Цвет: 'Серый' } }),
+      matching(41, 901), // Без остатка.
+      matching(42, 901, { name: 'Другой товар' }),
+      matching(43, 920), // Группа вне выбранного раздела.
+    ]
+    grouped.saveCatalog([
+      { guid: g(900), parentGuid: null, name: 'Лакокрасочные' },
+      { guid: g(901), parentGuid: g(900), name: 'Грунтовки' },
+      { guid: g(902), parentGuid: g(901), name: 'Акриловые' },
+      { guid: g(910), parentGuid: g(900), name: 'Скрытый' },
+      { guid: g(911), parentGuid: g(910), name: 'Подраздел' },
+      { guid: g(920), parentGuid: null, name: 'Другая группа' },
+    ], rows)
+    grouped.saveStock(rows.filter(i => i.guid !== g(41)).map(i => ({ itemGuid: i.guid, warehouseGuid: g(500), warehouseName: 'Минск', available: 1, changedAt: at })))
+    const query = { q: 'mav', section: g(900), sub: [g(901)], brand: ['Acme'], props: { Цвет: ['Белый'] }, inStock: true, limit: 30 }
+    const result = grouped.search(query)
+    expect(result.items).toHaveLength(30)
+    expect(result.total).toBe(37)
+    expect(result.groups).toEqual([
+      { guid: g(901), path: ['Лакокрасочные', 'Грунтовки'], count: 35 },
+      { guid: g(902), path: ['Лакокрасочные', 'Грунтовки', 'Акриловые'], count: 2 },
+    ])
+    for (const group of result.groups) {
+      const narrowed = grouped.search({ ...query, group: group.guid, limit: 60 })
+      expect(narrowed.total).toBe(group.count)
+      expect(narrowed.items.every(i => i.sectionGuid === group.guid)).toBe(true)
+    }
+    expect(grouped.search({ ...query, group: g(920) }).total).toBe(0)
+    expect(grouped.search({ ...query, group: g(911) }).total).toBe(0)
+    expect(grouped.search({ ...query, offset: 30 })).toMatchObject({ total: 37, groups: [] })
+    expect(grouped.search({ ...query, q: 'несуществующий' })).toMatchObject({ total: 0, groups: [] })
+    expect(grouped.search({ ...query, q: '' }).groups).toEqual([])
+    const page = await catalogPage(grouped, query, { status: 'no-contract' }, async () => new Map())
+    expect(page.groups).toEqual(result.groups)
+    expect(grouped.search({ ...query, section: undefined, sub: undefined }).groups.map(g => g.guid)).not.toContain(g(911))
+    db.close()
+  })
+
   it('остатки суммируются по складам, обновляются, удалённый товар уходит вместе с остатками', () => {
     store.saveCatalog([], [item(1)])
     const st = (wh: number, available: number) => ({ itemGuid: g(1).toUpperCase(), warehouseGuid: g(wh), warehouseName: `Склад ${wh}`, available, changedAt: at })

@@ -37,6 +37,19 @@ describe('сортировка каталога', () => {
     expect(filtersToQuery({ ...DEFAULT_FILTERS, section: G, sub: [G] }).sub).toEqual([G])
     expect(parseCatalogQuery({ sub: [G, 'x'] }).sub).toEqual([G])
   })
+  it('переход к группе сохраняет строку поиска, раздел, бренды, свойства и наличие', () => {
+    const group = '00000000-0000-0000-0000-000000000001'
+    const f = { ...DEFAULT_FILTERS, q: 'mav', section: group, sub: [group], brand: ['Acme'], props: { Цвет: ['Белый'] }, inStock: false, sort: 'sku' as const }
+    const query = filtersToQuery({ ...f, group })
+    expect(filtersFromQuery(query)).toEqual({ ...f, group })
+    expect(parseCatalogQuery(query)).toMatchObject({ q: 'mav', group, section: group, sub: [group], brand: ['Acme'], props: { Цвет: ['Белый'] }, inStock: false, sort: 'sku' })
+    expect(parseCatalogQuery({ q: 'mav', group: 'not-a-guid' }).group).toBeUndefined()
+    expect(parseCatalogQuery({ group }).group).toBeUndefined()
+    expect(filtersToQuery({ ...f, group, q: '' }).group).toBeUndefined()
+    expect(filtersFromQuery({ q: 'mav', group: 'bad' }).group).toBe('')
+    expect(filtersFromQuery({ q: 'mav', group: 'ABCDEF00-0000-0000-0000-000000000001' }).group).toBe('abcdef00-0000-0000-0000-000000000001')
+  })
+
   it('«Только в наличии» по умолчанию включено; в адресе — только выключение', () => {
     expect(filtersFromQuery({}).inStock).toBe(true)
     expect(filtersFromQuery({ inStock: '0' }).inStock).toBe(false)

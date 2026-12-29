@@ -9,6 +9,7 @@ import { compareValues, type PropFilters } from '../../shared/propFilter'
 import type { DatabaseSync } from 'node:sqlite'
 import type { ImageRefT, ItemT, SectionT, StockT } from '../../shared/onec/schemas'
 import { imageUrl, refFromUrl } from './imageStore'
+import type { CatalogSearchGroup } from '../../shared/catalogView'
 
 export interface CatalogItem {
   guid: string
@@ -40,6 +41,8 @@ export type CatalogSort = typeof SORTS[number]
 
 export interface CatalogQuery {
   q?: string
+  /** Точная группа результата поиска, дополнительно к разделу и остальным фильтрам. */
+  group?: string
   section?: string
   /** Выбранные подразделы раздела: товары любого из них (с вложенными). */
   sub?: string[]
@@ -294,7 +297,7 @@ export function createCatalogStore(db: DatabaseSync, opts: { hiddenSections?: ()
       return facets
     },
 
-    search(query: CatalogQuery): { items: CatalogItem[], total: number } {
+    search(query: CatalogQuery): { items: CatalogItem[], total: number, groups: CatalogSearchGroup[] } {
       const where: string[] = []
       const params: (string | number)[] = []
       const q = searchText((query.q ?? '').trim()).slice(0, SEARCH_MAX)
@@ -310,6 +313,10 @@ export function createCatalogStore(db: DatabaseSync, opts: { hiddenSections?: ()
         const ids = subs.length ? [...new Set(subs.flatMap(sectionWithChildren))] : [...inSection]
         where.push(`i.section_guid IN (${ids.map(() => '?').join(',')})`)
         params.push(...ids)
+      }
+      if (q && query.group) {
+        where.push('i.section_guid = ?')
+        params.push(lower(query.group))
       }
       if (query.brand?.length) {
         where.push(`i.brand IN (${query.brand.map(() => '?').join(',')})`)
@@ -342,10 +349,31 @@ export function createCatalogStore(db: DatabaseSync, opts: { hiddenSections?: ()
       }[sort]
       const limit = Math.min(Math.max(query.limit ?? 30, 1), CATALOG_PAGE_MAX)
       const offset = Math.max(query.offset ?? 0, 0)
-      const total = (db.prepare(`SELECT COUNT(*) AS n FROM catalog_item i ${clause}`).get(...params) as { n: number }).n
+      let groups: CatalogSearchGroup[] = []
+      let total: number
+      if (q && offset === 0) {
+        // Та же выборка, что и у товаров, без LIMIT/OFFSET. Группа — точный раздел,
+        // поэтому число на кнопке совпадает с итогом после перехода, даже если у раздела есть дети.
+        const counts = db.prepare(`SELECT i.section_guid AS guid, COUNT(*) AS n FROM catalog_item i ${clause} GROUP BY i.section_guid`)
+          .all(...params) as { guid: string, n: number }[]
+        const sections = new Map(allSections().map(s => [s.guid, s]))
+        groups = counts.map(({ guid, n }) => {
+          const path: string[] = []
+          const seen = new Set<string>()
+          for (let section = sections.get(guid); section && !seen.has(section.guid); section = sections.get(section.parentGuid ?? '')) {
+            seen.add(section.guid)
+            path.unshift(section.name)
+          }
+          return { guid, path: path.length ? path : ['Без раздела'], count: Number(n) }
+        }).sort((a, b) => b.count - a.count || a.path.join(' › ').localeCompare(b.path.join(' › '), 'ru') || a.guid.localeCompare(b.guid))
+        total = groups.reduce((sum, group) => sum + group.count, 0)
+      }
+      else {
+        total = Number((db.prepare(`SELECT COUNT(*) AS n FROM catalog_item i ${clause}`).get(...params) as { n: number }).n)
+      }
       const items = db.prepare(`SELECT ${COLUMNS} FROM catalog_item i ${join} ${clause} ORDER BY ${order} LIMIT ? OFFSET ?`)
         .all(...(byPrice ? [query.priceType!.toLowerCase()] : []), ...params, limit, offset) as unknown as CatalogItem[]
-      return { items, total: Number(total) }
+      return { items, total, groups }
     },
 
     item(guid: string): CatalogItemDetails | null {

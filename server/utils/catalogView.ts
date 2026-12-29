@@ -71,8 +71,11 @@ export function parseCatalogQuery(q: Record<string, unknown>): CatalogQuery {
   }
   const sort = str(q.sort)
   const section = str(q.section)
+  const search = str(q.q)?.slice(0, 100)
+  const group = str(q.group)
   return {
-    q: str(q.q)?.slice(0, 100),
+    q: search,
+    group: search?.trim() && group && GUID_RE.test(group) ? group : undefined,
     section: section && GUID_RE.test(section) ? section : undefined,
     sub: guids(q.sub),
     brand: brands(q.brand),
@@ -106,8 +109,8 @@ async function withPrices<T extends CatalogItem>(items: T[], pricing: ClientPric
 }
 
 export async function catalogPage(store: CatalogStore, query: CatalogQuery, pricing: ClientPricing, prices: PriceSource) {
-  const { items, total } = store.search(query)
-  return { ...(await withPrices(items, pricing, prices)), total }
+  const { items, total, groups } = store.search(query)
+  return { ...(await withPrices(items, pricing, prices)), total, groups }
 }
 
 export async function catalogItem(store: CatalogStore, guid: string, pricing: ClientPricing, prices: PriceSource) {
