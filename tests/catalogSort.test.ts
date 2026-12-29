@@ -47,6 +47,7 @@ describe('сортировка каталога', () => {
     expect(parseCatalogQuery({ group }).group).toBeUndefined()
     expect(filtersToQuery({ ...f, group, q: '' }).group).toBeUndefined()
     expect(filtersFromQuery({ q: 'mav', group: 'bad' }).group).toBe('')
+    expect(filtersFromQuery({ q: 'mav', group: 'ABCDEF00-0000-0000-0000-000000000001' }).group).toBe('abcdef00-0000-0000-0000-000000000001')
   })
 
   it('«Только в наличии» по умолчанию включено; в адресе — только выключение', () => {

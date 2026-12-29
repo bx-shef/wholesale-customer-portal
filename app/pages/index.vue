@@ -97,7 +97,7 @@ let timer: ReturnType<typeof setTimeout> | undefined
 watch(search, (v) => {
   clearTimeout(timer)
   timer = setTimeout(() => {
-    if (v.trim() !== filters.value.q) setFilters({ q: v })
+    if (v.trim() !== filters.value.q) setFilters({ q: v, group: '' })
   }, 300)
 })
 

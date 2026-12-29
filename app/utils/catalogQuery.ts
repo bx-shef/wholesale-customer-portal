@@ -28,7 +28,7 @@ export function filtersFromQuery(query: Record<string, unknown>): CatalogFilters
   const group = one(query.group)
   return {
     q,
-    group: q.trim() && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(group) ? group : '',
+    group: q.trim() && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(group) ? group.toLowerCase() : '',
     section: one(query.section),
     sub: many(query.sub),
     brand: many(query.brand),
