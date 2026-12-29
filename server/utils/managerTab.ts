@@ -31,6 +31,9 @@ export interface ContactInfo { id: number, name: string, phones: string[], email
 export interface TabDeps {
   /** Хосты портала, чьим токенам верим: без списка любой Битрикс24 подсунул бы свой токен. */
   allowedHosts: string[]
+  /** Показывать только контакты с разрешённой ролью 1С. */
+  enforceContactRole?: boolean
+  eligibleContactIds?: (companyId: number, contactIds: number[]) => Promise<number[]>
   userCall: UserCall
   dir: AccessDirectory
   /** Контакты компании с телефонами и почтой — через переданный вызов (токен сотрудника). */
@@ -47,8 +50,8 @@ export interface TabContact extends ContactInfo {
 }
 
 export type TabResult =
-  | { status: 200, body: { contacts: TabContact[], hasGuid: boolean } | { key: string, expiresAt: string | null } | { revoked: number } }
-  | { status: 400 | 403 | 409, body: { error: string } }
+  | { status: 200, body: { contacts: TabContact[], hasGuid: boolean, roleRequired?: boolean, roleUnavailable?: boolean, revocable?: TabContact[] } | { key: string, expiresAt: string | null } | { revoked: number } }
+  | { status: 400 | 403 | 409 | 503, body: { error: string } }
 
 /** Хост из домена фрейма: только имя и порт, без схемы, пути и учётных данных. */
 export function normalizeHost(domain: string): string | null {
@@ -75,7 +78,7 @@ export function accessState(r: AccessRecord | undefined, now: Date): TabContact[
 }
 
 const ERRORS = {
-  contact_not_in_company: 'Контакт не привязан к этой компании',
+  contact_not_in_company: 'Контакт не привязан к компании или не имеет требуемой роли',
   company_without_guid: 'У компании нет GUID 1С — она ещё не пришла из 1С',
   bad_ttl: 'Неверный срок действия',
 } as const
@@ -101,29 +104,69 @@ export async function runTabAction(req: TabRequest, deps: TabDeps, now = new Dat
   }
 
   if (req.action === 'list') {
-    const contacts = await deps.listCompanyContacts(req.companyId, asUser)
-    // GUID 1С — сразу при открытии: без него выдать ключ нельзя, и узнавать это по клику поздно.
-    const hasGuid = !!(await deps.dir.getCompany(req.companyId))?.onecGuid
-    const records = (await deps.dir.listAccessByContacts(contacts.map(c => c.id))).filter(r => r.companyId === req.companyId)
-    return {
-      status: 200,
-      body: {
-        hasGuid,
-        contacts: contacts.map((c) => {
-          // Записей на контакт в компании может быть несколько после ручных правок: берём действующую.
-          const own = records.filter(r => r.contactId === c.id)
-          const r = own.find(x => accessState(x, now) === 'active') ?? own[0]
-          return { ...c, access: accessState(r, now), expiresAt: r?.expiresAt ?? null }
-        }),
-      },
+    let candidates: ContactInfo[] = []
+    let contactsUnavailable = false
+    try {
+      candidates = await deps.listCompanyContacts(req.companyId, asUser)
     }
-  }
+    catch (e) {
+      if (!deps.enforceContactRole) throw e
+      contactsUnavailable = true
+    }
+    const hasGuid = !!(await deps.dir.getCompany(req.companyId))?.onecGuid
+    const records = deps.enforceContactRole
+      ? await (deps.dir.listCompanyAccess?.(req.companyId) ?? Promise.reject(new Error('Full access list unavailable')))
+      : (await deps.dir.listAccessByContacts(candidates.map(c => c.id))).filter(r => r.companyId === req.companyId)
+    const visible: TabContact[] = candidates.map((c) => {
+      const own = records.filter(r => r.contactId === c.id)
+      const r = own.find(x => accessState(x, now) === 'active') ?? own[0]
+      return { ...c, access: accessState(r, now), expiresAt: r?.expiresAt ?? null }
+    })
+    if (!deps.enforceContactRole) return { status: 200, body: { contacts: visible, hasGuid } }
 
+    const contacts: TabContact[] = []
+    let roleUnavailable = contactsUnavailable
+    try {
+      if (contactsUnavailable || !deps.eligibleContactIds) throw new Error('Role filter unavailable')
+      const allowedIds = new Set(await deps.eligibleContactIds(req.companyId, visible.map(c => c.id)))
+      contacts.push(...visible.filter(contact => allowedIds.has(contact.id)))
+    }
+    catch {
+      // Не выдаём новые ключи без проверки, но разрешаем отозвать уже выданные.
+      roleUnavailable = true
+      contacts.length = 0
+    }
+    const allowed = new Set(contacts.map(c => c.id))
+    const shown = new Map(visible.map(c => [c.id, c]))
+    const revocableIds = new Set(records.filter(r => accessState(r, now) === 'active' && !allowed.has(r.contactId)).map(r => r.contactId))
+    const revocable = [...revocableIds].map((id): TabContact => shown.get(id) ?? {
+      id, name: `Контакт ${id}`, phones: [], emails: [], access: 'active', expiresAt: null,
+    })
+    return { status: 200, body: { contacts, hasGuid, roleRequired: true, roleUnavailable, revocable } }
+  }
   if (!req.contactId) return { status: 400, body: { error: 'Не выбран контакт' } }
 
   if (req.action === 'issue') {
-    const result = await issueAccessKey(deps.dir, { contactId: req.contactId, companyId: req.companyId }, now)
-    if (!result.ok) return { status: 409, body: { error: ERRORS[result.error] } }
+    if (deps.enforceContactRole) {
+      try {
+        const contact = await asUser('crm.contact.get', { id: req.contactId }) as { ID?: string | number } | null
+        if (!contact || Number(contact.ID) !== req.contactId) return denied
+      }
+      catch { return denied }
+    }
+    let result: Awaited<ReturnType<typeof issueAccessKey>>
+    try {
+      result = await issueAccessKey(deps.dir, { contactId: req.contactId, companyId: req.companyId }, now)
+    }
+    catch {
+      return { status: 503, body: { error: 'Не удалось проверить или выдать доступ. Попробуйте позже.' } }
+    }
+    if (!result.ok) {
+      const message = result.error === 'contact_not_in_company' && !deps.enforceContactRole
+        ? 'Контакт не привязан к этой компании'
+        : ERRORS[result.error]
+      return { status: 409, body: { error: message } }
+    }
     deps.forgetAccess(result.accessId)
     await deps.onIssued?.(req.companyId).catch(e => console.error(`[company-tab] client deal ${req.companyId}: ${(e as Error).name}`))
     return { status: 200, body: { key: result.key, expiresAt: result.expiresAt } }

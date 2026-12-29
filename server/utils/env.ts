@@ -27,6 +27,8 @@ export interface ServerEnv {
   onecMockClients: string[]
   /** Сколько минут данные клиента из 1С считаются свежими при входе (`ONEC_CLIENT_TTL_MIN`, по умолчанию 15). */
   onecClientTtlMin: number
+  /** GUID роли 1С для выдачи ключа; пусто — прежнее поведение. */
+  onecAccessRoleGuid: string
   /** Склады для остатков клиенту по OData, через запятую; пусто — «Основной склад». */
   onecStockWarehouses: string[]
   /** OData: заказы ЛК → документы 1С и их статусы (`ONEC_ODATA_ORDERS=true`); иначе поток заказов пропускается. */
@@ -82,6 +84,7 @@ export function readServerEnv(source: NodeJS.ProcessEnv = process.env): ServerEn
     onecPassword: get('ONEC_PASSWORD'),
     onecMock: get('ONEC_MOCK').toLowerCase() === 'true',
     onecMode: parseOnecMode(get('ONEC_MODE')),
+    onecAccessRoleGuid: get('ONEC_ACCESS_ROLE_GUID'),
     // Клиенты 1С по OData уходят в компании Б24: включаются отдельно, после проверки стендом (PR #63).
     // Заказы ЛК пишутся в 1С: включаются отдельно, после проверки стендом на тестовой базе.
     onecOdataOrders: get('ONEC_ODATA_ORDERS').trim().toLowerCase() === 'true',

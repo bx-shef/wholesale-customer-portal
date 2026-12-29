@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { useRoleAccessDirectory } from '../../../../utils/roleAccess'
 
 // Выдать или перевыпустить ключ доступа к ЛК контакту компании. Ключ — в ответе один раз;
 // прежний ключ и открытые им сессии перестают действовать сразу (отпечаток ключа в сессии).
@@ -13,7 +14,7 @@ export default defineMcpTool({
     ttlDays: z.number().int().positive().max(MAX_TTL_DAYS).optional().describe('Срок действия в днях; без него — бессрочно до отзыва'),
   },
   handler: async (input) => {
-    const result = await issueAccessKey(useAccessDirectory(), input)
+    const result = await issueAccessKey(useRoleAccessDirectory(), input)
     if (!result.ok) return { isError: true, content: [{ type: 'text' as const, text: result.error }] }
     forgetAccessCheck(result.accessId)
     await ensureClientDealAfterIssue(input.companyId)

@@ -20,6 +20,9 @@ const ACCESS_LABEL = {
 let b24: B24Frame | null = null
 const companyId = ref<number | null>(null)
 const contacts = ref<Contact[]>([])
+const revocable = ref<Contact[]>([])
+const roleRequired = ref(false)
+const roleUnavailable = ref(false)
 const hasGuid = ref(true)
 const loading = ref(true)
 const busy = ref<number | null>(null)
@@ -46,11 +49,19 @@ async function load() {
   loading.value = true
   error.value = ''
   try {
-    const r = await api<{ contacts: Contact[], hasGuid?: boolean }>('list')
+    const r = await api<{ contacts: Contact[], hasGuid?: boolean, revocable?: Contact[], roleRequired?: boolean, roleUnavailable?: boolean }>('list')
     contacts.value = r.contacts
+    revocable.value = r.revocable ?? []
+    roleRequired.value = r.roleRequired === true
+    roleUnavailable.value = r.roleUnavailable === true
     hasGuid.value = r.hasGuid !== false
   }
   catch (e) {
+    contacts.value = []
+    revocable.value = []
+    roleUnavailable.value = false
+    roleRequired.value = false
+    hasGuid.value = true
     error.value = message(e)
   }
   finally {
@@ -152,12 +163,25 @@ onMounted(async () => {
       </p>
     </B24Card>
 
-    <B24Card v-else-if="!error && contacts.length === 0">
+    <B24Card v-else-if="!error && contacts.length === 0 && !roleUnavailable">
       <p class="text-sm">
-        У компании нет контактов. Добавьте контакт клиента в карточку компании — и выдайте ему доступ здесь.
+        {{ roleRequired ? 'Нет контактов с подтверждённой ролью 1С для выдачи доступа.' : 'У компании нет контактов. Добавьте контакт клиента в карточку компании — и выдайте ему доступ здесь.' }}
       </p>
     </B24Card>
 
+    <B24Alert v-if="roleUnavailable" color="air-primary-alert" title="Не удалось проверить право на доступ" description="Проверьте связь с 1С и Bitrix24. Выдача ключей временно недоступна; ранее выданные ключи можно отозвать ниже." />
+
+    <template v-if="revocable.length">
+      <p class="font-semibold">
+        Выданные доступы без подтверждённой роли
+      </p>
+      <B24Card v-for="c in revocable" :key="`revoke-${c.id}`">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <span>{{ c.name }}</span>
+          <B24Button color="air-secondary-alert" :disabled="busy !== null" :label="confirmRevoke === c.id ? 'Точно отозвать?' : 'Отозвать'" @click="revoke(c)" />
+        </div>
+      </B24Card>
+    </template>
     <B24Card v-for="c in contacts" :key="c.id">
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div class="flex flex-col gap-1 min-w-0">

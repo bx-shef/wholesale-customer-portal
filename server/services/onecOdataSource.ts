@@ -11,6 +11,7 @@
  * подставляют мок — чужие данные в CRM хуже, чем отказ потока.
  */
 import type { z } from 'zod'
+import { onecContactsWithRole } from './onecContactRole'
 import type { CatalogPage, ClientsPage, ClientT, ImageFileT, OrderCreated, OrderRequest, OrderStatusPage, OrderStatusRowT, TripsPage, TripT, ItemT, PriceT, PricesPage, SectionT, StockPage, StockT } from '../../shared/onec/schemas'
 import { pageOfSorted, sortSnapshot, stampByVersion, type SortedSnapshot, type VersionMark } from '../utils/odataSnapshot'
 import { OnecError, type ListParams } from './onec'
@@ -166,6 +167,10 @@ export class OdataOnec {
   }
 
   /** Один клиент по GUID (решение владельца 2026-10-22): точечные запросы, без снимка всех партнёров. */
+  /** Контакты партнёра с ролью для выдачи ключа — один ограниченный постраничный запрос. */
+  roleContactGuids(partnerGuid: string, roleGuid: string): Promise<string[]> {
+    return onecContactsWithRole(this.client, { partnerGuid, roleGuid, today: minskDay(this.options.now?.() ?? new Date()) })
+  }
   async clientByGuid(guid: string): Promise<ClientT | null> {
     const src = await readClientSourcesFor(this.client, guid)
     if (!src) return null
