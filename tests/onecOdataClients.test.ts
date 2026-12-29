@@ -139,6 +139,14 @@ describe('mapClients', () => {
     expect(sampleName('ИП Иванов')).toBe('ИП… (9 симв.)')
   })
 
+  it('адрес доставки точки имеет приоритет над юридическим, запасной адрес сохраняется', () => {
+    const legal = { Ref_Key: G(1), Тип: 'Адрес', Вид_Key: G(60), Представление: 'Юридический адрес', Город: 'Ивацевичи' }
+    const delivery = { ...legal, Вид_Key: 'f442b76e-be7a-11e5-93ed-00226408a4de', Представление: 'Адрес точки' }
+    const selected = mapClients(base({ contacts: [legal, delivery] }), TODAY)[0]!.client
+    expect(selected.deliveryAddresses.map(a => a.address)).toEqual(['Адрес точки'])
+    expect(selected.address).toBe('Адрес точки')
+    expect(mapClients(base({ contacts: [legal] }), TODAY)[0]!.client.deliveryAddresses.map(a => a.address)).toEqual(['Юридический адрес'])
+  })
   it('город доставки — бизнес-регион партнёра; без него — зона (2026-11-18)', () => {
     const partners = [{ ...base().partners[0]!, БизнесРегион_Key: G(70) }]
     const regions = new Map([[G(70), 'Иваново']])
