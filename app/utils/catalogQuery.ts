@@ -3,6 +3,8 @@ import { parseProps, propsToQuery, type PropFilters } from '../../shared/propFil
 /** Состояние каталога в адресе: ссылкой можно поделиться, «назад» возвращает к тем же фильтрам. */
 export interface CatalogFilters {
   q: string
+  /** Точная группа, выбранная в результатах поиска. */
+  group: string
   section: string
   /** Подразделы выбранного раздела (третий уровень) — кнопками над списком; пусто — весь раздел. */
   sub: string[]
@@ -14,7 +16,7 @@ export interface CatalogFilters {
   sort: 'name' | 'sku' | 'available' | 'price' | 'price_desc'
 }
 
-export const DEFAULT_FILTERS: CatalogFilters = { q: '', section: '', sub: [], brand: [], props: {}, inStock: true, sort: 'name' }
+export const DEFAULT_FILTERS: CatalogFilters = { q: '', group: '', section: '', sub: [], brand: [], props: {}, inStock: true, sort: 'name' }
 
 const BRANDS_MAX = 20
 const many = (v: unknown) => [...new Set((Array.isArray(v) ? v : [v]).filter((x): x is string => typeof x === 'string' && x !== ''))].slice(0, BRANDS_MAX)
@@ -22,8 +24,11 @@ const one = (v: unknown) => (typeof v === 'string' ? v : Array.isArray(v) && typ
 
 export function filtersFromQuery(query: Record<string, unknown>): CatalogFilters {
   const sort = one(query.sort)
+  const q = one(query.q)
+  const group = one(query.group)
   return {
-    q: one(query.q),
+    q,
+    group: q.trim() && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(group) ? group : '',
     section: one(query.section),
     sub: many(query.sub),
     brand: many(query.brand),
@@ -37,7 +42,10 @@ export function filtersFromQuery(query: Record<string, unknown>): CatalogFilters
 /** В адрес — только отличия от умолчаний, чтобы чистый каталог оставался голым `/`. */
 export function filtersToQuery(f: CatalogFilters): Record<string, string | string[]> {
   const out: Record<string, string | string[]> = {}
-  if (f.q.trim()) out.q = f.q.trim()
+  if (f.q.trim()) {
+    out.q = f.q.trim()
+    if (f.group) out.group = f.group
+  }
   if (f.section) out.section = f.section
   if (f.section && f.sub.length) out.sub = f.sub
   if (f.brand.length) out.brand = f.brand

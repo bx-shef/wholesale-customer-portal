@@ -54,6 +54,7 @@ watch(firstError, (e) => {
 const extra = ref<CatalogItemView[]>([])
 const items = computed(() => [...(first.value?.items ?? []), ...extra.value])
 const total = computed(() => first.value?.total ?? 0)
+const searchGroups = computed(() => filters.value.q.trim() && status.value === 'success' ? first.value?.groups ?? [] : [])
 const priceStatus = computed(() => first.value?.priceStatus ?? 'ok')
 const loadingMore = ref(false)
 const moreFailed = ref(false)
@@ -156,7 +157,7 @@ const panelProps = computed(() => (desktop.value ? {} : { direction: 'bottom', h
 const sortItems = SORT_ITEMS
 const brandItems = computed(() => (options.value?.brands ?? []).map(b => b.trim()).filter(Boolean).map(b => ({ label: b, value: b })))
 // Хлебные крошки раздела: каждое звено — меню соседних разделов (SectionCrumbs).
-const crumbLink = (guid: string) => ({ path: '/', query: filtersToQuery({ ...filters.value, section: guid, sub: [], props: {} }) })
+const crumbLink = (guid: string) => ({ path: '/', query: filtersToQuery({ ...filters.value, section: guid, group: '', sub: [], props: {} }) })
 const crumbVisible = computed(() => {
   const keep = new Set((filters.value.inStock ? options.value?.stockSections : options.value?.itemSections)?.map(g => g.toLowerCase()) ?? [])
   const all = options.value?.sections ?? []
@@ -175,7 +176,7 @@ const subSections = computed(() => {
 })
 function toggleSub(guid: string) {
   const cur = filters.value.sub
-  setFilters({ sub: cur.includes(guid) ? cur.filter(g => g !== guid) : [...cur, guid] })
+  setFilters({ group: '', sub: cur.includes(guid) ? cur.filter(g => g !== guid) : [...cur, guid] })
 }
 /** Характеристика с таким числом значений и меньше — галочками, больше — выпадающим списком. */
 const CHECKBOX_MAX = 12
@@ -231,6 +232,25 @@ function resetAll() {
         <p v-if="items.length" class="text-sm text-(--ui-color-design-plain-na-content-secondary)">
           Найдено: {{ total }}
         </p>
+
+        <section v-if="filters.q.trim() && (searchGroups.length || filters.group)" class="flex flex-col gap-2" aria-label="Группы найденных товаров">
+          <div class="flex flex-wrap items-center gap-2">
+            <p class="text-sm font-medium">Группы найденных товаров</p>
+            <B24Button v-if="filters.group" size="sm" color="air-tertiary" label="Все группы" @click="setFilters({ group: '' })" />
+          </div>
+          <div v-if="searchGroups.length" class="flex flex-wrap gap-2">
+            <B24Button
+              v-for="group in searchGroups"
+              :key="group.guid"
+              size="sm"
+              :color="filters.group === group.guid ? 'air-primary' : 'air-secondary'"
+              :label="`${group.path.join(' › ')} (${group.count})`"
+              :aria-pressed="filters.group === group.guid"
+              class="max-w-full whitespace-normal text-start"
+              @click="setFilters({ group: group.guid })"
+            />
+          </div>
+        </section>
 
         <B24Empty
           v-if="status === 'success' && !loadingMore && items.length === 0"

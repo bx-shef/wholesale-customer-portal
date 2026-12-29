@@ -20,7 +20,10 @@ export interface CatalogItemView {
   price: ItemPriceView | null
 }
 
-export interface CatalogPageView { items: CatalogItemView[], total: number, priceStatus: PriceStatus }
+/** Группа поиска: точный раздел товара и число совпадений во всей выборке. */
+export interface CatalogSearchGroup { guid: string, path: string[], count: number }
+
+export interface CatalogPageView { items: CatalogItemView[], total: number, priceStatus: PriceStatus, groups: CatalogSearchGroup[] }
 
 export interface CatalogItemDetailsView extends CatalogItemView {
   description: string
